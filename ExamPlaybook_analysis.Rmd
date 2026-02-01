@@ -1,0 +1,2851 @@
+---
+title: "Sustained Evaluation of Exam Playbook over 2018-2022"
+author: "Luke Rutten, Nate Woznicki, Desmond Ong"
+date: "`r format(Sys.time(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: hide
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+fontsize: 12pt
+---
+
+
+
+Last updated Jan 31, 2026. Code was contributed by Luke R., Nate W., and Desmond O.; Desmond did a final pass through the code to verify everything. This analysis supports the following paper:
+
+> Chen, P.\*, Rutten, L.\*, Woznicki, N.\*, Fan, Y.-H., Derry, H. A., Hayward, B. T., Murray, E., Hayward, C., Matz, R. L., & Ong, D. C. (under review). Scaling Strategic Resource Use: A Sustained Evaluation of the Long-Term Effectiveness of a Social Psychological Intervention in Real World Classrooms. 
+
+This document contains the analysis of the Exam Playbook data from the ECoach system. The data was collected from various courses at the University of Michigan, focusing on student engagement with the Exam Playbook and its impact on exam performance.
+
+
+
+Text that actually shows up in the manuscript is given in Quotes, like this:
+
+> Quote block text
+
+As far as possible the code will fill in those numbers automatically when this file is knitted, to reduce human errors in transferring numbers from analysis to manuscript. 
+
+Non-quoted text is text that is kept in this analysis file for explanation. Please use the button below to hide non-quoted text when viewing the knitted document.
+
+<button id="button-show-paper-text" class="btn btn-light btn-sm" type="button">
+    Show Only Paper Text
+</button>
+
+
+
+```{js echo=F}
+document.getElementById("button-show-paper-text").addEventListener("click", function() {
+  var elements = document.querySelectorAll(".not-text");
+  elements.forEach(function(element) {
+    element.classList.toggle("hidden");
+  });
+});
+```
+
+```{r preamble, warning = F, message = F}
+GLOBAL_NUM_DIGITS = 3
+options(scipen = 1, digits = GLOBAL_NUM_DIGITS)
+
+library(tidyverse)
+library(DT)
+library(metafor) ## for rma(), rma.mv()
+library(ggpubr)
+library(pander)
+library(lme4) ## for lmer()
+
+set.seed(42) # always the answer
+
+my_theme <-  theme_bw() + 
+  theme(legend.position="top",
+        strip.background = element_rect(fill="#FFFFFF"),
+        strip.text = element_text(size=12),
+        axis.text = element_text(size=12),
+        axis.title.x = element_text(size=14, vjust=-0.2),
+        axis.title.y = element_text(size=14, vjust=0.8),
+        legend.text = element_text(size=12),
+        title = element_text(size=18, vjust=1),
+        panel.grid = element_blank())
+
+# helper functions
+report.p.value = function(p) {
+  if (is.na(p)) {
+    return("NA")
+  } else if (p < .001) {
+    return("p < .001")
+  } else {
+    return(paste0("p = ", format(p, digits=3)))
+  }
+}
+
+report.lmer.in.text = 
+  function(lmer_DF, variable_name, 
+           num_digits = GLOBAL_NUM_DIGITS, no_b = FALSE) {
+    return(
+      paste0(ifelse(no_b, "", 
+                    paste0("b = ", 
+                           format(lmer_DF[variable_name, "b"], 
+                                  digits=num_digits), ", ")),
+             "[", format(lmer_DF[variable_name, "ci.lb"], digits=num_digits),
+             ", ", format(lmer_DF[variable_name, "ci.ub"], digits=num_digits), 
+             "], t = ", format(lmer_DF[variable_name, "t"], digits=num_digits),
+             ", ", report.p.value(lmer_DF[variable_name, "p"])
+      )
+    )
+}
+```
+
+::: {.not-text}
+# Reading in data
+
+```{r read-in-data, message=F, echo=T, eval=T}
+data_graded <- read.csv("final_data/cleaned_data.csv") %>%
+  mutate(semester = 
+           factor(semester, 
+                  levels = c("FA2018", "WN2019", "FA2019", 
+                             "WN2020", "FA2020", "WN2021", 
+                             "FA2021", "WN2022", "FA2022")),
+         covid_phase = 
+           factor(covid_phase, levels=c("Pre", "During", "Post")),
+         # recoding for paper
+         course_title = 
+           recode(course_title,
+                  ECON101C = "ECON101A",
+                  ECON101D = "ECON101B",
+                  STATS250G = "STATS250A",
+                  STATS250M = "STATS250B",
+                  STATS250R = "STATS250C"
+           )
+  ) 
+
+
+# this next set is to read in the LIWC data
+#These LIWC results are just resource justification (mirroring the 2017 study)
+exam_level_resources <- left_join(
+  read_csv("Text analysis/Post-LIWC Data/Full_Qual_Data-Cleaned - Default LIWC.csv") %>%
+    select(user_id:name,exam_number:semester,WC:ethnicity),
+  read_csv("Text analysis/Post-LIWC Data/Full_Qual_Data-Cleaned - Metacog LIWC.csv") %>%
+    rename("metacog_dic" = "Dic") %>%
+    select(-Segment)
+) %>% mutate(
+  course_title = 
+           recode(course_title,
+                  ECON101C = "ECON101A",
+                  ECON101D = "ECON101B",
+                  STATS250G = "STATS250A",
+                  STATS250M = "STATS250B",
+                  STATS250R = "STATS250C"
+           )
+)
+
+#Average the student data
+avg_data_basic <- exam_level_resources %>%
+  group_by(user_id, course_semester, course_title,
+           semester, exam_score_avrg, semester_gpa,
+           prior_gpa, race, gender, fg_status, converted_SAT) %>%
+  summarize(
+    at_least_1_checklist_complete = sum(checklist_complete),
+    at_least_1_purpose_complete = sum(purpose_complete),
+    at_least_1_plan_complete = sum(plan_complete),
+    avg_wc = mean(WC,na.rm=TRUE),
+    avg_exam_format = mean(`Exam Format`,na.rm=TRUE),
+    avg_str_weak = mean(`Str/Weak`,na.rm=TRUE),
+    avg_learn_understand = mean(`Learning/Understanding`,na.rm=TRUE),
+    avg_social_process = mean(`Social Process`,na.rm=TRUE),
+    emotion_anxious_avg = mean(emotion_anxious_avg,na.rm=TRUE),
+    emotion_confident_avg = mean(emotion_confident_avg,na.rm=TRUE),
+    emotion_determined_avg = mean(emotion_determined_avg,na.rm=TRUE),
+    emotion_excited_avg = mean(emotion_excited_avg,na.rm=TRUE),
+    emotion_excited_avg = mean(emotion_excited_avg,na.rm=TRUE),
+    emotion_frustrated_avg = mean(emotion_frustrated_avg,na.rm=TRUE),
+    emotion_insecure_avg = mean(emotion_insecure_avg,na.rm=TRUE),
+    emotion_prepared_avg = mean(emotion_prepared_avg,na.rm=TRUE)) %>%
+  mutate(
+    at_least_1_checklist_complete = 
+      case_when(at_least_1_checklist_complete == 0 ~ 0,
+                at_least_1_checklist_complete > 0 ~ 1),
+    at_least_1_purpose_complete = 
+      case_when(at_least_1_purpose_complete == 0 ~ 0,
+                at_least_1_purpose_complete > 0 ~ 1),
+    at_least_1_plan_complete = 
+      case_when(at_least_1_plan_complete == 0 ~ 0,
+                at_least_1_plan_complete > 0 ~ 1),
+    exam_format_yn = 
+      case_when(avg_exam_format == 0 ~ 0,
+                avg_exam_format > 0 ~ 1),
+    learn_understand_yn = 
+      case_when(avg_learn_understand == 0 ~ 0,
+                avg_learn_understand > 0 ~ 1),
+    str_weak_yn = case_when(avg_str_weak == 0 ~ 0,
+                            avg_str_weak > 0 ~ 1),
+    social_process_yn = 
+      case_when(avg_social_process == 0 ~ 0,
+                avg_social_process > 0 ~ 1)) %>%
+  mutate(
+    number_components_complete = 
+      sum(at_least_1_checklist_complete,
+          at_least_1_purpose_complete,
+          at_least_1_plan_complete),
+    metacog_variety = sum(exam_format_yn,learn_understand_yn,
+                          str_weak_yn,social_process_yn)
+  )
+
+# Add in the rest of the main data back, and 
+# adding a variable to define exploratory and confirmatory partitions for text analysis
+avg_data_full <- data_graded %>% 
+  left_join(avg_data_basic) %>%
+  mutate(split_sem = case_when(
+    semester_number < 5 ~ "Explore",
+    semester_number > 4 ~ "Confirm"
+  ))
+```
+
+# Descriptives and Demographics
+:::
+
+::: {.text}
+> We studied how `r nrow(data_graded)` students enrolled in `r length(table(data_graded$coach_id))` classes at a large Midwestern university interacted with and benefited from the Exam Playbook. Students enrolled in selected STEM and Economics courses across `r length(unique(data_graded$semester))` semesters (Fall 2018 through Fall 2022) were offered the opportunity to use (or not) the Exam Playbook as part of their regular learning journey. The `r length(unique(data_graded$subject))` courses included were: Introductory Statistics, Introductory Math, Introductory Biology, General Chemistry, General Physics, Introductory Computer Science, Introductory Engineering, and Introductory Economics. Details of each class (for instance, in some semesters, there were multiple sections of the same course offered by different instructors) and student demographics are provided in Table 1 and Supplemental Table S1. 
+> 
+> In line with recent recommendations to shift the focus of psychological research toward both effect size estimation (vs purely null-hypothesis testing; Funder & Ozer, 2019) and heterogeneity analyses (vs assuming universal main effects; Bryan et al., 2021), we conducted a “mini meta-analysis” within our data set (Goh et al., 2016), treating each of the 76 classes as a unique “experiment” using a random-effects meta-analysis model. This approach enabled us to assess the overall effectiveness of the Exam Playbook, as well as to examine the generalizability and heterogeneity of the effect across different courses and different classrooms. The effectiveness analyses, Covid-related analyses, and demographic heterogeneity were all pre-registered before analysis (https://osf.io/edhc9). The component-completion analyses were not pre-registered.
+:::
+
+
+::: {.not-text}
+Total N = `r nrow(data_graded)` (summing enrollment across all classes in sample, double-counting multiple enrolled students).
+
+Total unique N = `r length(unique(data_graded$user_id))`.
+
+The next few tables provide some demographic information of the sample.
+
+```{r demographics-tables, echo=T, eval=T}
+genders <- as.data.frame(
+  table(data_graded$STDNT_SEX_SHORT_DES)
+) %>%
+  mutate(percent = 100*round(Freq / nrow(data_graded), 3)) %>%
+  rename("Gender" = Var1)
+
+race_ethnicity <- as.data.frame(
+  table(data_graded$STDNT_ETHNC_GRP_SHORT_DES)
+) %>%
+  mutate(percent = 100*round(Freq / nrow(data_graded), 3)) %>%
+  rename("Race" = Var1)
+
+SES_df <- as.data.frame(
+  table(data_graded$EST_GROSS_FAM_INC_DES)
+) %>%
+  mutate(percent = 100*round(Freq / nrow(data_graded), 3)) %>% 
+  mutate(Var1 = 
+           factor(Var1, 
+                  levels=c("Less than $25,000", "$25,000 - $49,999", 
+                           "$50,000 - $74,999", "$75,000 - $99,999", 
+                           "$100,000 - $149,999", "$150,000 - $199,999",
+                           "More than $200,000"))) %>%
+  arrange(Var1)
+
+SES_df = SES_df %>% bind_rows(
+  (data.frame(Var1 = "Unknown", 
+              Freq = nrow(data_graded)-sum(SES_df$Freq)) %>% 
+     mutate(percent = 100*round(Freq / nrow(data_graded), 3)))) %>%
+  rename("Family Income" = Var1)
+
+pander(genders)
+pander(race_ethnicity)
+pander(SES_df)
+```
+
+
+### Classes/Semesters
+
+This next table shows which courses were offered in which semesters (1 = offered, 0 = not offered):
+
+```{r course-semester-table, echo=T, display='as-if'} 
+classes <- data_graded %>%
+  select(course_title, semester) %>%
+  unique()
+
+pander(table(classes$course_title, classes$semester), split.table=Inf)
+```
+
+
+NOTE: the letter suffixes for ECON101X and STATS250X are taught by  different instructors.
+
+## Analysis basic information
+
+### Unit of analysis 
+Our main dependent variable of academic performance was an averaged exam score for each student, averaged over all the exams in a course; we did this as each course may offer a different number of exams (from 2 to 6). Thus, the unit of observation in our main analysis is each student in each class (rather than each exam taken by each student in each class). We chose to focus on exam grades as (well-designed) exams test individual mastery of learning objectives, rather than course grades which may have additional components (participation, group work, etc.) that are not as relevant to content mastery. 
+
+
+# Exam Playbook Use
+
+We defined “Exam Playbook Use” as whether a student used the Exam Playbook at least once in their course. Specifically, we operationalized this as completing the Exam Playbook through selecting learning resources and making a plan to use those resources. We do not have a measure if the student actually followed through on their plan. This is a conservative definition: if a course had six exams on which the Exam Playbook could be used, and the student only used it on one of the exams, we still count that student as having “used” the Exam Playbook for the course. 
+:::
+
+
+::: {.text}
+
+### TABLE 1
+
+> Percentage Uptake of the Exam Playbook Across All the Classes in Our Sample.
+
+```{r playbook-use-table, echo = T, eval=T}
+pb_usage_by_course_semester <- data_graded %>%
+  group_by(course_title, covid_phase, semester) %>%
+  summarise(
+    number_of_students = n(),
+    playbook_users = sum(at_least_1_plan),
+    .groups = "drop_last"
+  ) %>% ungroup() %>%
+  mutate(
+    percentage_uptake_rounded = round(playbook_users / number_of_students, 3) * 100,
+    prop = playbook_users / number_of_students,
+    se_prop = sqrt( prop * (1 - prop) / number_of_students)
+    #total_students = sum(number_of_students)
+  )
+
+## table 1
+pb_usage_by_course_semester %>% 
+  select(course_title, semester, percentage_uptake_rounded) %>% 
+  pivot_wider(id_cols = course_title, names_from=semester, values_from=percentage_uptake_rounded) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 11, dom = 't') ) %>% formatRound(2:10, digits=1) 
+
+```
+
+> Note. Numbers represent the proportion of students in the class which used the Exam Playbook at least once across the various exams within a class. Dashes represent where the Exam Playbook was not made available in a particular class or the class was not offered. The suffixes _A to _C indicate when a particular course was taught by multiple instructors in a de-coordinated fashion (i.e., they could have different exams), so we treat those as separate classes that happened to teach the same subject content.
+
+
+
+> Did students use the Exam Playbook? Yes, with heterogeneity, as expected of real life. Across all classes, an average of `r mean(pb_usage_by_course_semester$percentage_uptake_rounded)`% (sd = `r sd(pb_usage_by_course_semester$percentage_uptake_rounded)`%; range: 
+`r min(pb_usage_by_course_semester$percentage_uptake_rounded)` - `r max(pb_usage_by_course_semester$percentage_uptake_rounded)`) of students used the Exam Playbook (Table 1). Use of the Exam Playbook was operationalized as using the Playbook at least once during their course. Note that the Exam Playbook was offered before class exams, which could occur multiple times in a course (see Methods for more details). 
+
+# Continued demonstration of the effectiveness of the Exam Playbook.
+
+
+```{r calculate-effects-overall, echo=T, eval=T}
+# Overall Effectiveness of the Exam Playbook
+pb_condition.effect <- data.frame(
+  course_semester = unique(data_graded$course_semester)
+) %>% left_join(
+  (data_graded %>%
+     select(course_semester, course_title, semester, 
+            semester_number, covid_phase, is_covid_semester) %>%
+     unique()), 
+  by = "course_semester") %>% mutate(
+    estimate = NA,
+    se = NA,
+    standardized_estimate = NA,
+    standardized_se = NA
+  )
+
+for (i in 1:length(pb_condition.effect$course_semester)){ 
+  # regress by class
+  this_course_semester = pb_condition.effect$course_semester[i]
+  
+  model.temp <- data_graded %>% 
+    filter(course_semester == this_course_semester) %>%
+    lm(exam_score_avrg ~ at_least_1_plan, data = .) %>% 
+    summary()
+  
+  pb_condition.effect$estimate[i] <- 
+    model.temp$coefficients["at_least_1_plan", "Estimate"]
+  pb_condition.effect$se[i] <- 
+    model.temp$coefficients["at_least_1_plan", "Std. Error"]
+  
+  model.temp.standardized <- data_graded %>% 
+    filter(course_semester == this_course_semester) %>%
+    lm(exam_score_avrg_standardized ~ at_least_1_plan, data = .) %>% 
+    summary()
+  
+  pb_condition.effect$standardized_estimate[i] <- 
+    model.temp.standardized$coefficients["at_least_1_plan", "Estimate"]
+  pb_condition.effect$standardized_se[i] <- 
+    model.temp.standardized$coefficients["at_least_1_plan", "Std. Error"]
+}
+
+
+# Getting the total average effect
+pb_condition.effect.summary <- rma(yi = estimate, sei = se, data = pb_condition.effect)
+
+pb_condition.effect.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, data = pb_condition.effect)
+
+
+effectiveness_table_overall = data.frame(
+  semester = c("Overall"),
+  es = pb_condition.effect.summary$b[1],
+  es_se = pb_condition.effect.summary$se[1],
+  es_ci = paste(format(pb_condition.effect.summary$ci.lb[1], digits=3),
+                format(pb_condition.effect.summary$ci.ub[1], digits=3), sep=", "),
+  standardized_es = pb_condition.effect.standardized.summary$b[1],
+  standardized_es_se = pb_condition.effect.standardized.summary$se[1],
+  standardized_es_ci = 
+    paste(format(pb_condition.effect.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.standardized.summary$ci.ub[1], digits=3), sep=", ")
+)
+
+datatable(effectiveness_table_overall, 
+          rownames = FALSE,
+          # only display the table, and nothing else; https://datatables.net/reference/option/dom
+          options = list(dom = 't')) %>% 
+  formatRound(columns=c('es', 'es_se', "standardized_es", "standardized_es_se"), digits=3)
+
+```
+
+
+> Did students’ self-administration of the Exam Playbook benefit their exam performance? Yes, it did (consistent with our pre-registration). We used a mixed-effects meta-regression model to compare the average exam score of students who used the Playbook at least once, to the scores of students who did not. 
+Within these `r nrow(pb_condition.effect)` classes, we found that students who used the Playbook scored an average of 
+`r pb_condition.effect.summary$b[1]`
+([95% CI: `r pb_condition.effect.summary$ci.lb[1]`, `r pb_condition.effect.summary$ci.ub[1]`], 
+p < .001) percentage points higher than non-Playbook users (Fig 2). 
+To translate to standardized terms, this `r pb_condition.effect.summary$b[1]` percentage point difference corresponds to a Cohen’s d of `r pb_condition.effect.standardized.summary$b[1]` (i.e., `r pb_condition.effect.standardized.summary$b[1]` standard deviations). 
+This result replicates previous findings of an effectiveness of 2.17 percentage points (d=0.18) of the Exam Playbook across fourteen classes (Chen et al., 2022). 
+Moreover, an intervention effect of 0.2 is considered large in the field of educational intervention work, especially for interventions which are free, brief, and easily scalable (Hill et al., 2018; Yeager et al., 2019). In the current sample, the effect of the Playbook was positive in 
+`r sum(pb_condition.effect$estimate > 0)` of the `r nrow(pb_condition.effect)` classes. 
+
+
+
+### Figure 2: Forest plot showing the effect size of using the Exam Playbook for each class in our sample.
+
+```{r plot-effect-sizes-all, fig.height=7, fig.width=8.5}
+
+pb_condition.effect.plothelp <- data.frame(
+  "x.diamond" = c(
+    pb_condition.effect.summary$ci.lb[1],
+    pb_condition.effect.summary$b[1],
+    pb_condition.effect.summary$ci.ub[1],
+    pb_condition.effect.summary$b[1]),
+  "y.diamond" = c(
+    -2,
+    -2 + 1.5,
+    -2,
+    -2 - 1.5)
+)
+
+#pb_condition.effect %>% group_by(course_title) %>% summarize(mean = mean(estimate)) %>% arrange(mean)
+      # Reordering based on effect size
+      # 1 CHEM130      0.382
+      #  2 ECON101A     0.428
+      #  3 PHYSICS140   1.36 
+      #  4 MATH105      1.61 
+      #  5 EECS183      1.70 
+      #  6 ECON101B     1.92 
+      #  7 ENGR101      2.30 
+      #  8 BIOLOGY171   3.16 
+      #  9 STATS250C    5.25 
+      # 10 STATS250B    6.39 
+      # 11 STATS250A    8.83 
+reordered.labels.for.graph = c("Chemistry", 
+                               "Economics_A", 
+                               "Physics",
+                               "Math", 
+                               "Computer Science", 
+                               "Economics_B",
+                               "Engineering", 
+                               "Biology", 
+                               "Statistics_C",
+                               "Statistics_B", 
+                               "Statistics_A")
+
+pb_condition.effect.reorder.by.es = pb_condition.effect %>%
+  mutate(course_title = 
+           factor(course_title,
+                  levels = c("CHEM130", 
+                             "ECON101A", 
+                             "PHYSICS140",
+                             "MATH105", 
+                             "EECS183", 
+                             "ECON101B",
+                             "ENGR101", 
+                             "BIOLOGY171", 
+                             "STATS250C",
+                             "STATS250B", 
+                             "STATS250A"),
+                  labels = reordered.labels.for.graph)) %>%
+  arrange(course_title, semester) %>% 
+  mutate(course_num =  
+          100*(course_title == "Chemistry") +
+           90*(course_title == "Economics_A") + 
+           80*(course_title == "Physics") +
+           70*(course_title == "Math") +
+           60*(course_title == "Computer Science") +
+           50*(course_title == "Economics_B") + 
+           40*(course_title == "Engineering") +
+           30*(course_title == "Biology") +
+           20*(course_title == "Statistics_C") + 
+           10*(course_title == "Statistics_B") + 
+            0*(course_title == "Statistics_A") +
+            9*(semester == "FA2018") +
+            8*(semester == "WN2019") +
+            7*(semester == "FA2019") + 
+            6*(semester == "WN2020") + 
+            5*(semester == "FA2020") + 
+            4*(semester == "WN2021") +
+            3*(semester == "FA2021") + 
+            2*(semester == "WN2022") + 
+            1*(semester == "FA2022")) %>% 
+  mutate(ci.lb = estimate - 1.96 * se,
+         ci.ub = estimate + 1.96 * se)
+
+overall.meta.graph <- pb_condition.effect.reorder.by.es %>%
+  ggplot() + 
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin =  1 -1, ymax =  9 +1, 
+                   alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 11 -1, ymax = 19 +1, 
+                   alpha = .3, fill = "grey30") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 21 -1, ymax = 29 +1, 
+                   alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 31 -1, ymax = 39 +1, 
+                   alpha = .3, fill = "grey30") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 41 -1, ymax = 49 +1, 
+                   alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 51 -1, ymax = 59 +1, 
+                   alpha = .3, fill = "grey30") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 61 -1, ymax = 69 +1, 
+                   alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 71 -1, ymax = 79 +1, 
+                   alpha = .3, fill = "grey30") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 81 -1, ymax = 89 +1, 
+                   alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 91 -1, ymax = 99 +1, 
+                   alpha = .3, fill = "grey30") +
+  annotate("rect", xmin = -13, xmax = 18, 
+                   ymin = 101-1, ymax = 109+1, 
+                   alpha = .3, fill = "grey70") +
+  scale_y_continuous(breaks = c(
+    (101+109)/2,
+    (91+99)/2,
+    (81+89)/2,
+    (71+79)/2,
+    (61+69)/2,
+    (51+59)/2,
+    (41+49)/2,
+    (31+39)/2,
+    (21+29)/2,
+    (11+19)/2,
+    (1+9)/2,
+    -2), labels = c(reordered.labels.for.graph, "All Courses")) +
+  geom_point(
+    aes(x = estimate, y = course_num, color = semester), size = 3) + 
+  geom_errorbarh(
+    aes(xmin = ci.lb, xmax = ci.ub, 
+        y = course_num, color = semester), height = .2) + 
+  scale_colour_manual(
+    values = c("gray1", "grey6", "grey11", "grey21", "grey31",
+               "grey41", "grey51", "grey61", "grey71")) +
+  geom_vline(xintercept = 0, lty = 2) +
+  
+  # plotting meta-analytic effect
+  geom_polygon(data = pb_condition.effect.plothelp, 
+               aes(x = x.diamond, y = y.diamond), linewidth = 0.1) +
+  scale_x_continuous(breaks = -8:14) +
+  coord_cartesian(xlim = c(-11, 16), ylim = c(0, 107)) + 
+  # somehow i need even smaller limits to reduce the empty white space, 
+  # and it doesn't cut off my data??
+  labs(color = "Semester") +
+  xlab("Difference in Average Exam Score (percentage points)") +
+  ylab("Course") + 
+  my_theme
+
+overall.meta.graph
+# 8.5 by 7
+```
+
+> Individual points indicate the effect size for that particular class in that semester; error bars indicate 95% confidence interval. Separate offerings of the same course are grouped together and indicated with shaded rectangles for visibility. Courses are ordered according to increasing (mean) effect sizes, e.g., courses with the highest (mean) effect sizes are near the bottom of the graph. The meta-analytic effect is shown at the bottom, where the width of the diamond indicates the 95% confidence interval.
+
+
+```{r calculate-effectiveness-controlling-for-prior-perf, echo=T, eval=T}
+# prior_gpa: 22,725 out of 53,299 do not have prior gpa.
+# converted_SAT: 4,513 do not have (8.5% missing)
+
+#table(is.na(data_graded$prior_gpa))
+#table(is.na(data_graded$converted_SAT))
+
+pb_condition.effect_controllingForPriorPerf <- 
+  data.frame(
+    course_semester = unique(data_graded$course_semester)
+  ) %>% left_join(
+    (data_graded %>%
+       select(course_semester, course_title, semester, 
+              semester_number, covid_phase, is_covid_semester) %>%
+       unique()),
+    by = "course_semester") %>% mutate(
+      estimate = NA,
+      se = NA,
+      standardized_estimate = NA,
+      standardized_se = NA
+    )
+
+
+for (i in 1:length(pb_condition.effect_controllingForPriorPerf$course_semester)){ 
+  # regress by class
+  this_course_semester = pb_condition.effect_controllingForPriorPerf$course_semester[i]
+  
+  model.temp <- data_graded %>%
+    filter(course_semester == this_course_semester) %>%
+    lm(exam_score_avrg ~ at_least_1_plan + converted_SAT, data = .) %>%
+    summary()
+  
+  pb_condition.effect_controllingForPriorPerf$estimate[i] <-
+    model.temp$coefficients["at_least_1_plan", "Estimate"]
+  pb_condition.effect_controllingForPriorPerf$se[i] <-
+    model.temp$coefficients["at_least_1_plan", "Std. Error"]
+  
+  model.temp.standardized <- data_graded %>%
+    filter(course_semester == this_course_semester) %>%
+    lm(exam_score_avrg_standardized ~ at_least_1_plan + converted_SAT, data = .) %>%
+    summary()
+  
+  pb_condition.effect_controllingForPriorPerf$standardized_estimate[i] <-
+    model.temp.standardized$coefficients["at_least_1_plan", "Estimate"]
+  pb_condition.effect_controllingForPriorPerf$standardized_se[i] <-
+    model.temp.standardized$coefficients["at_least_1_plan", "Std. Error"]
+}
+
+
+# Getting the total average effect
+pb_condition.effect_controllingForPriorPerf.summary <- 
+  rma(yi = estimate, sei = se, 
+      data = pb_condition.effect_controllingForPriorPerf)
+
+pb_condition.effect_controllingForPriorPerf.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, 
+      data = pb_condition.effect_controllingForPriorPerf)
+
+```
+
+
+> These effects remained consistent when controlling for college entrance exam scores as an additional robustness check: Exam Playbook users scored an average of `r pb_condition.effect_controllingForPriorPerf.summary$b[1]` ([`r pb_condition.effect_controllingForPriorPerf.summary$ci.lb[1]`, `r pb_condition.effect_controllingForPriorPerf.summary$ci.ub[1]`], Cohen’s d = `r pb_condition.effect_controllingForPriorPerf.standardized.summary$b[1]`, p < .001) percentage points higher than non-users on their average exam scores after controlling for college entrance exam scores. Note that because most of the students in these introductory STEM and Economics courses were freshmen, we did not have prior GPA data for 43% of the sample, so we used college entrance scores (available SAT or ACT scores, converted to the same scale) as a covariate for prior academic achievement. 
+# Metacognitive processes underlying the effectiveness of the Exam Playbook
+
+> How does completion of the various core intervention components relate to its effectiveness? The intervention comprised three main components: a student would select from among a list of learning resources available for their class (“checklist”), provide a written explanation for why each resource would be beneficial to their learning (“purpose”), and create a plan for how, where, and when they would use these resources (“plan”). Students could additionally complete a separate, post-exam component that asked them to reflect on the usefulness of the resources that they had actually used (“reflection”). 
+
+:::
+::: {.not-text}
+
+### Component Completion - Descriptives
+
+Among those that completed the intervention, did they complete a component at least once?
+
+Most students that completed an intervention did at least the whole thing once, except for the purpose section.
+
+```{r component-completion-descriptives-overall, echo=T, eval=T}
+
+avg_data_full %>%
+  filter(at_least_1_intro == 1) %>%
+  summarize("Of those who started, how many completed at least one plan" = round(mean(at_least_1_plan,na.rm=TRUE),6)) %>%
+  datatable(options = list(dom = 't'))
+
+avg_data_full %>%
+  filter(at_least_1_plan == 1) %>%
+  summarize("Pre-Exam Components completed (max 3)" = round(mean(number_components_complete,na.rm=TRUE),3),
+            "Checklist Complete" = round(mean(at_least_1_checklist_complete,na.rm=TRUE),6),
+            "Purpose Complete" = round(mean(at_least_1_purpose_complete,na.rm=TRUE),6),
+            "Plan Complete" = round(mean(at_least_1_plan_complete,na.rm=TRUE),6),
+            "POST-EXAM Reflection Complete" = round(mean(at_least_1_reflection,na.rm=TRUE),6)
+  ) %>%
+  datatable(options = list(dom = 't'))
+```
+
+What about by course?
+
+Within all courses, students that completed the intervention completed the checklist and the plan at least 95%, but there was notable variance by course in terms of completing the purpose section (69% - 95%).
+
+```{r component-completion-descriptives-by-course, echo=T, eval=T}
+avg_data_full %>%
+  filter(at_least_1_plan == 1) %>%
+  group_by(course_title) %>%
+  summarize("Components completed (max 3)" = round(mean(number_components_complete,na.rm=TRUE),3),
+            "Checklist Complete" = round(mean(at_least_1_checklist_complete,na.rm=TRUE),6),
+            "Purpose Complete" = round(mean(at_least_1_purpose_complete,na.rm=TRUE),6),
+            "Plan Complete" = round(mean(at_least_1_plan_complete,na.rm=TRUE),6)
+  ) %>%
+  datatable(options = list(dom = 't', pageLength = 15))
+
+component_completion_rates_grand_mean = avg_data_full %>%
+  filter(at_least_1_plan == 1) %>%
+  summarize("Checklist" = mean(at_least_1_checklist_complete,na.rm=TRUE),
+            "Purpose" = mean(at_least_1_purpose_complete,na.rm=TRUE),
+            "Plan" = mean(at_least_1_plan_complete,na.rm=TRUE),
+            "Reflection" = mean(at_least_1_reflection,na.rm=TRUE))
+```
+
+
+### Component Completion - Analyses
+
+Among those who completed the intervention, was there a difference in final exam grade based on completing components of the intervention?
+
+```{r lmer-component-completion, echo=T, eval=T}
+lmer_component_completion = avg_data_full %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ at_least_1_checklist_complete + 
+         at_least_1_purpose_complete +
+         at_least_1_plan_complete + 
+         at_least_1_reflection +
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+lmer_component_completion_df = data.frame(
+  row.names = c("Checklist", "Purpose", "Plan", "Reflect"),
+  b = c(lmer_component_completion$coefficients["at_least_1_checklist_complete", "Estimate"],
+        lmer_component_completion$coefficients["at_least_1_purpose_complete", "Estimate"],
+        lmer_component_completion$coefficients["at_least_1_plan_complete", "Estimate"],
+        lmer_component_completion$coefficients["at_least_1_reflection", "Estimate"]),
+  
+  t = c(lmer_component_completion$coefficients["at_least_1_checklist_complete", "t value"],
+        lmer_component_completion$coefficients["at_least_1_purpose_complete", "t value"],
+        lmer_component_completion$coefficients["at_least_1_plan_complete", "t value"],
+        lmer_component_completion$coefficients["at_least_1_reflection", "t value"]),
+  
+  ci.lb = 
+    c(lmer_component_completion$coefficients["at_least_1_checklist_complete", "Estimate"] - 
+        lmer_component_completion$coefficients["at_least_1_checklist_complete", "Std. Error"] *
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_purpose_complete", "Estimate"] - 
+        lmer_component_completion$coefficients["at_least_1_purpose_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_plan_complete", "Estimate"] - 
+        lmer_component_completion$coefficients["at_least_1_plan_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_reflection", "Estimate"] - 
+        lmer_component_completion$coefficients["at_least_1_reflection", "Std. Error"] * 
+        qnorm(0.975)),
+  
+  ci.ub = 
+    c(lmer_component_completion$coefficients["at_least_1_checklist_complete", "Estimate"] + 
+        lmer_component_completion$coefficients["at_least_1_checklist_complete", "Std. Error"] *
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_purpose_complete", "Estimate"] + 
+        lmer_component_completion$coefficients["at_least_1_purpose_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_plan_complete", "Estimate"] + 
+        lmer_component_completion$coefficients["at_least_1_plan_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion$coefficients["at_least_1_reflection", "Estimate"] + 
+        lmer_component_completion$coefficients["at_least_1_reflection", "Std. Error"] * 
+        qnorm(0.975)),
+  
+  p = c((1-pnorm(abs(lmer_component_completion$coefficients["at_least_1_checklist_complete", "t value"])))*2,
+        (1-pnorm(abs(lmer_component_completion$coefficients["at_least_1_purpose_complete", "t value"])))*2,
+        (1-pnorm(abs(lmer_component_completion$coefficients["at_least_1_plan_complete", "t value"])))*2,
+        (1-pnorm(abs(lmer_component_completion$coefficients["at_least_1_reflection", "t value"])))*2)
+)
+
+
+
+# controlling for prior achievement
+### --- note that here, `checklist` had to be dropped due to rank deficiency
+lmer_component_completion_controlling_for_prior = avg_data_full %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ at_least_1_checklist_complete + 
+         at_least_1_purpose_complete + 
+         at_least_1_plan_complete + 
+         at_least_1_reflection +
+         scale(converted_SAT) + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+lmer_component_completion_controlling_for_prior_df = data.frame(
+  row.names = c("Purpose", "Plan", "Reflect"),
+  b = c(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "Estimate"],
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "Estimate"],
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "Estimate"]),
+  t = c(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "t value"],
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "t value"],
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "t value"]),
+  
+  ci.lb = 
+    c(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "Estimate"] - 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "Estimate"] - 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "Estimate"] - 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "Std. Error"] * 
+        qnorm(0.975)),
+  
+  ci.ub = 
+    c(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "Estimate"] + 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "Estimate"] + 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "Estimate"] + 
+        lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "Std. Error"] * 
+        qnorm(0.975)),
+  
+  p = c((1-pnorm(abs(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_purpose_complete", "t value"])))*2,
+        (1-pnorm(abs(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_plan_complete", "t value"])))*2,
+        (1-pnorm(abs(lmer_component_completion_controlling_for_prior$coefficients["at_least_1_reflection", "t value"])))*2)
+)
+```
+
+```{r lmer-component-completion-reporting-results, echo=T, eval=F}
+#
+# Does completing components predict exam performance? Yes, for purpose and reflect.
+# 
+# Checklist
+# (b = `r lmer_component_completion_df["Checklist", "b"]`, 
+# CI = [`r lmer_component_completion_df["Checklist", "ci.lb"]`, `r lmer_component_completion_df["Checklist", "ci.ub"]`],
+# t = `r lmer_component_completion_df["Checklist", "t"]`,
+# `r report.p.value(lmer_component_completion_df["Checklist", "p"])`). 
+# 
+# Purpose
+# (b = `r lmer_component_completion_df["Purpose", "b"]`, 
+# CI = [`r lmer_component_completion_df["Purpose", "ci.lb"]`, `r lmer_component_completion_df["Purpose", "ci.ub"]`],
+# t = `r lmer_component_completion_df["Purpose", "t"]`,
+# `r report.p.value(lmer_component_completion_df["Purpose", "p"])`). 
+# 
+# Plan
+# (b = `r lmer_component_completion_df["Plan", "b"]`, 
+# CI = [`r lmer_component_completion_df["Plan", "ci.lb"]`, `r lmer_component_completion_df["Plan", "ci.ub"]`],
+# t = `r lmer_component_completion_df["Plan", "t"]`,
+# `r report.p.value(lmer_component_completion_df["Plan", "p"])`). 
+# 
+# **POST-EXAM** Reflection
+# (b = `r lmer_component_completion_df["Reflect", "b"]`, 
+# CI = [`r lmer_component_completion_df["Reflect", "ci.lb"]`, `r lmer_component_completion_df["Reflect", "ci.ub"]`],
+# t = `r lmer_component_completion_df["Reflect", "t"]`,
+# `r report.p.value(lmer_component_completion_df["Reflect", "p"])`). 
+# 
+# 
+# 
+# 
+# ---
+# 
+# 
+# Does the impact of completing the purpose section hold after controlling for prior achievement? (college entrance scores)
+# 
+# Yes (but checklist (as a predictor) had to be dropped for rank deficiency)
+# 
+# 
+# 
+# 
+# Purpose (controlling for prior achievement)
+# 
+# (b = `r lmer_component_completion_controlling_for_prior_df["Purpose", "b"]`, 
+# CI = [`r lmer_component_completion_controlling_for_prior_df["Purpose", "ci.lb"]`, `r lmer_component_completion_controlling_for_prior_df["Purpose", "ci.ub"]`],
+# t = `r lmer_component_completion_controlling_for_prior_df["Purpose", "t"]`,
+# `r report.p.value(lmer_component_completion_controlling_for_prior_df["Purpose", "p"])`).  
+# 
+# 
+# Plan (controlling for prior achievement); not significant
+# 
+# (b = `r lmer_component_completion_controlling_for_prior_df["Purpose", "b"]`, 
+# CI = [`r lmer_component_completion_controlling_for_prior_df["Purpose", "ci.lb"]`, `r lmer_component_completion_controlling_for_prior_df["Purpose", "ci.ub"]`],
+# t = `r lmer_component_completion_controlling_for_prior_df["Purpose", "t"]`,
+# `r report.p.value(lmer_component_completion_controlling_for_prior_df["Purpose", "p"])`).  
+# 
+# 
+# **POST-EXAM** Reflection (controlling for prior achievement)
+# 
+# (b = `r lmer_component_completion_controlling_for_prior_df["Reflect", "b"]`, 
+# CI = [`r lmer_component_completion_controlling_for_prior_df["Reflect", "ci.lb"]`, `r lmer_component_completion_controlling_for_prior_df["Reflect", "ci.ub"]`],
+# t = `r lmer_component_completion_controlling_for_prior_df["Reflect", "t"]`,
+# `r report.p.value(lmer_component_completion_controlling_for_prior_df["Reflect", "p"])`).  
+```
+
+:::
+::: {.text}
+
+> We used a mixed-effects linear regression to assess if providing a valid response to the checklist, purpose, plan, and reflection at least once in their course (see Methods for specific operationalizations), all entered in the model together, was associated with higher average exam scores among students who completed the intervention (N = `r avg_data_full %>% filter(at_least_1_plan == 1) %>% nrow()`), accounting for random effects of course and semester. 
+> Neither completing the checklist (`r report.p.value(lmer_component_completion_df["Checklist", "p"])`) nor the planning components (`r report.p.value(lmer_component_completion_df["Plan", "p"])`) were associated with higher exam scores, although one limitation is that the completion rates for the checklist and planning components are near ceiling (99%), so we could just be unable to detect an effect.
+>
+> Completing the purpose component (completion rate `r component_completion_rates_grand_mean$Purpose*100`%) was associated with a `r lmer_component_completion_df["Purpose", "b"]` percentage point increase in average exam score 
+`r report.lmer.in.text(lmer_component_completion_df, "Purpose", no_b=TRUE)`). 
+Note that this comparison is strictly among students who used the intervention: in other words, students who used the intervention and provided a valid response to the purpose component, on average, scored higher than students who clicked past the purpose component without writing anything. 
+We also found a significant effect of completing the post-exam reflection component (completion rate `r component_completion_rates_grand_mean$Reflect*100`%; 
+`r report.lmer.in.text(lmer_component_completion_df, "Reflect")`). However, this result is more difficult to interpret: On one hand, the post-exam reflection is written after the student takes the exam, and so cannot directly affect scores for that exam. However, it might still suggest something about how students who fill in a post-exam reflection may generally be practicing metacognition that is associated with academic performance. 
+>
+> These effects held even when adding college exam scores, a measure of prior achievement, as a covariate: engaging with the purpose component being associated with a `r lmer_component_completion_controlling_for_prior_df["Purpose", "b"]` percentage point increase in average exam score 
+(`r report.lmer.in.text(lmer_component_completion_controlling_for_prior_df, "Purpose", no_b=TRUE)`), and engaging with the post-exam reflection was associated with a `r lmer_component_completion_controlling_for_prior_df["Reflect", "b"]` percentage point increase 
+`r report.lmer.in.text(lmer_component_completion_controlling_for_prior_df, "Reflect", no_b=TRUE)`). This suggests that the metacognitive activity of strategizing about which resources would be the most useful is a particularly important component of this intervention. 
+>
+>
+>
+> Zooming in, we next examined the psychological processes that the students endorsed while responding to the “purpose” portion of the intervention, similar to the examination of students’ open-ended responses in Chen et al. (2017). But given the large scale of this study, with `r avg_data_full %>% filter(at_least_1_plan == 1, avg_wc>0) %>% nrow()` students providing open-ended responses to the intervention, compared to only 179 in Chen et al. (2017), we did not manually code each individual’s purpose component for the key psychological processes (as done in the Chen et al., 2017, paper). Instead, here, we adopted an analytical approach that is more scalable: we identified themes and quantified them using an automated analysis technique. Specifically, we used Linguistic Inquiry and Word Count (LIWC; Boyd et al., 2022) software, which counts the proportion of words that we identified as key terms reflecting relevant psychological processes used by students (which we specify in “dictionaries”, researcher-defined lists of words that capture the construct of interest).
+> 
+> Adopting a practice of cross-validation that is common in data science, we split our dataset into an “Exploratory” partition of the first 4 semesters (on which we constructed our themes and conducted initial analyses) and a “Confirmatory” partition of the last 5 semesters (on which we verified that the identified themes still had predictive value). This practice of cross-validation avoids overfitting the themes on the whole dataset.
+> 
+> To perform thematic discovery within the Exploratory partition, we reviewed 472 open-ended responses to the purpose component with a minimum of 50 responses from each subject (e.g., biology, economics, statistics, etc.) and made a list of terms (individual words and short phrases; i.e., unigrams and short n-grams) that best represented when that theme was present in a student’s response. We identified four themes that roughly corresponded to four of the five themes from the original Chen and colleagues’ (2017) experiments: (1) Exam format, where the student described selecting resources that allowed them to base their studying on the format and parameters of the exam (example terms include: multiple choice, exam conditions, pacing); (2) learning/understanding, where the student described selecting resources that would be help them understand and master the material (e.g., clarify, connection, conceptualize); (3) strengths/weaknesses, where the student described selecting resources while considering their own strengths and areas for growth (e.g., strength, bad at, diagnose); and (4) social process, where the student indicated peers, instructors, or help-seeking as part of their studying process (e.g., study group, ask, collaborate).
+> 
+> Next, we used LIWC to calculate the number of instances of these themes (based on appearance of these relevant terms) within the Exploratory partition. For each theme, we created a binary variable to indicate if the theme was present or not in an individual student’s response. 
+> 
+> We used mixed-effects linear regression with these themes as predictors (entered together) to predict average exam score, while controlling for total word count (as longer responses tend to have more themes and may also reflect more effort in completing the intervention). In a second model, we tested for the effect of metacognitive variety by counting the number of themes endorsed by each student (range: 0-4). We conducted all variable construction and the initial analysis using the Exploratory partition. Then, we repeated the analyses on the Confirmatory partition to assess the consistency of our findings (Fig. 3).
+
+:::
+::: {.not-text}
+#### Exploratory Semesters [First Four]
+
+```{r descriptives-exploratory-semesters, echo=T, eval=T}
+bind_rows(
+  avg_data_full %>%
+    filter(at_least_1_plan == 1) %>%
+    filter(split_sem == "Explore") %>%
+    summarize("Mean Word Count" = round(mean(avg_wc,na.rm=TRUE),2),
+              "Median Word Count" = median(avg_wc,na.rm=TRUE),
+              "Exam Format" = round(mean(exam_format_yn,na.rm=TRUE),2),
+              "Learning and Understanding" = round(mean(learn_understand_yn,na.rm=TRUE),2),
+              "Str/Weak" = round(mean(str_weak_yn,na.rm=TRUE),2),
+              "Social Process" = round(mean(social_process_yn,na.rm=TRUE),2)
+    ) %>% mutate(course_title = "Overall"),
+  avg_data_full %>%
+    filter(at_least_1_plan == 1) %>%
+    filter(split_sem == "Explore") %>%
+    group_by(course_title) %>%
+    summarize("Mean Word Count" = round(mean(avg_wc,na.rm=TRUE),2),
+              "Median Word Count" = median(avg_wc,na.rm=TRUE),
+              "Exam Format" = round(mean(exam_format_yn,na.rm=TRUE),2),
+              "Learning and Understanding" = round(mean(learn_understand_yn,na.rm=TRUE),2),
+              "Str/Weak" = round(mean(str_weak_yn,na.rm=TRUE),2),
+              "Social Process" = round(mean(social_process_yn,na.rm=TRUE),2)
+    )) %>%
+  datatable(options = list(dom = 't'))
+```
+
+#### Confirmatory Semesters [Last Five]
+
+```{r descriptives-confirmatory-semesters, echo=T, eval=T}
+bind_rows(
+  avg_data_full %>%
+    filter(at_least_1_plan == 1) %>%
+    filter(split_sem == "Confirm") %>%
+    summarize("Mean Word Count" = round(mean(avg_wc,na.rm=TRUE),2),
+              "Median Word Count" = median(avg_wc,na.rm=TRUE),
+              "Exam Format" = round(mean(exam_format_yn,na.rm=TRUE),2),
+              "Learning and Understanding" = round(mean(learn_understand_yn,na.rm=TRUE),2),
+              "Str/Weak" = round(mean(str_weak_yn,na.rm=TRUE),2),
+              "Social Process" = round(mean(social_process_yn,na.rm=TRUE),2)
+    ) %>% mutate(course_title = "Overall"),
+  avg_data_full %>%
+    filter(at_least_1_plan == 1) %>%
+    filter(split_sem == "Confirm") %>%
+    group_by(course_title) %>%
+    summarize("Mean Word Count" = round(mean(avg_wc,na.rm=TRUE),2),
+              "Median Word Count" = median(avg_wc,na.rm=TRUE),
+              "Exam Format" = round(mean(exam_format_yn,na.rm=TRUE),2),
+              "Learning and Understanding" = round(mean(learn_understand_yn,na.rm=TRUE),2),
+              "Str/Weak" = round(mean(str_weak_yn,na.rm=TRUE),2),
+              "Social Process" = round(mean(social_process_yn,na.rm=TRUE),2)
+    )) %>%
+  datatable(options = list(dom = 't'))
+```
+
+
+### Text-Based Metacognition - Analyses
+
+
+#### Exploratory Semesters [First Four]
+
+What aspects of metacognition supported better scores among those that completed the intervention?
+
+```{r lmer-metacognition-exploratory, echo=T, eval=T}
+lmer_metacognition_completion_exploratory = avg_data_full %>%
+  filter(split_sem == "Explore") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ exam_format_yn + learn_understand_yn + 
+         str_weak_yn + social_process_yn + avg_wc + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+lmer_metacognition_completion_exploratory_df = data.frame(
+  row.names = c("Exam Format", "Learning/Understanding", "Strengths and Weaknesses", "Social Processes"),
+  b = c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Estimate"],
+        lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Estimate"],
+        lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Estimate"],
+        lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Estimate"]),
+  t = c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "t value"],
+        lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "t value"],
+        lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "t value"],
+        lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "t value"]),
+  ci.lb = 
+    c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Estimate"] - 
+        lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Estimate"] - 
+        lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Estimate"] - 
+        lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Estimate"] - 
+        lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Estimate"] + 
+        lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Estimate"] + 
+        lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Estimate"] + 
+        lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Estimate"] + 
+        lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "t value"])))*2)
+)
+```
+
+
+Exam Format
+(b = `r lmer_metacognition_completion_exploratory_df["Exam Format", "b"]`, 
+CI = [`r lmer_metacognition_completion_exploratory_df["Exam Format", "ci.lb"]`, `r lmer_metacognition_completion_exploratory_df["Exam Format", "ci.ub"]`],
+t = `r lmer_metacognition_completion_exploratory_df["Exam Format", "t"]`,
+`r report.p.value(lmer_metacognition_completion_exploratory_df["Exam Format", "p"])`). 
+
+Learning/Understanding
+(b = `r lmer_metacognition_completion_exploratory_df["Learning/Understanding", "b"]`, 
+CI = [`r lmer_metacognition_completion_exploratory_df["Learning/Understanding", "ci.lb"]`, `r lmer_metacognition_completion_exploratory_df["Learning/Understanding", "ci.ub"]`],
+t = `r lmer_metacognition_completion_exploratory_df["Learning/Understanding", "t"]`,
+`r report.p.value(lmer_metacognition_completion_exploratory_df["Learning/Understanding", "p"])`). 
+
+Strengths and Weaknesses
+(b = `r lmer_metacognition_completion_exploratory_df["Strengths and Weaknesses", "b"]`, 
+CI = [`r lmer_metacognition_completion_exploratory_df["Strengths and Weaknesses", "ci.lb"]`, `r lmer_metacognition_completion_exploratory_df["Strengths and Weaknesses", "ci.ub"]`],
+t = `r lmer_metacognition_completion_exploratory_df["Strengths and Weaknesses", "t"]`,
+`r report.p.value(lmer_metacognition_completion_exploratory_df["Strengths and Weaknesses", "p"])`). 
+
+Social Processes
+(b = `r lmer_metacognition_completion_exploratory_df["Social Processes", "b"]`, 
+CI = [`r lmer_metacognition_completion_exploratory_df["Social Processes", "ci.lb"]`, `r lmer_metacognition_completion_exploratory_df["Social Processes", "ci.ub"]`],
+t = `r lmer_metacognition_completion_exploratory_df["Social Processes", "t"]`,
+`r report.p.value(lmer_metacognition_completion_exploratory_df["Social Processes", "p"])`). 
+
+
+```{r lmer-metacognition-controlling-for-prior-exploratory, echo=T, eval=T}
+lmer_metacognition_completion_controlling_for_prior_exploratory = avg_data_full %>%
+  filter(split_sem == "Explore") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ exam_format_yn + learn_understand_yn + 
+         str_weak_yn + social_process_yn + avg_wc + 
+         scale(converted_SAT) + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+
+lmer_metacognition_completion_controlling_for_prior_exploratory_df = data.frame(
+  row.names = c("Exam Format", "Learning/Understanding", "Strengths and Weaknesses", "Social Processes"),
+  b = c(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "Estimate"]),
+  t = c(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "t value"]),
+  ci.lb = 
+    c(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["exam_format_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["learn_understand_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["str_weak_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_exploratory$coefficients["social_process_yn", "t value"])))*2)
+)
+
+
+
+
+# with "metacognitive variety" = sum of the 4 metacognitive variables
+lmer_metacognitive_variety_controlling_for_prior_exploratory = avg_data_full %>%
+  filter(split_sem == "Explore") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ metacog_variety + avg_wc + scale(converted_SAT) + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+
+
+lmer_metacognitive_variety_controlling_for_prior_exploratory_df = data.frame(
+  row.names = c("Metacognitive Variety"),
+  b = c(lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "Estimate"]),
+  t = c(lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "t value"]),
+  ci.lb = 
+    c(lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "Estimate"] - 
+        lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "Estimate"] + 
+        lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognitive_variety_controlling_for_prior_exploratory$coefficients["metacog_variety", "t value"])))*2)
+)
+```       
+       
+When controlling for prior achievement, the results were similar, but the social process variable was no longer significant.
+:::
+::: {.text}
+
+> In the Exploratory partition, we found that among students who provided open-ended responses, mentions of exam format 
+(`r report.lmer.in.text(lmer_metacognition_completion_exploratory_df, "Exam Format")`)
+and learning/understanding 
+(`r report.lmer.in.text(lmer_metacognition_completion_exploratory_df, "Learning/Understanding")`)
+were positively associated with exam scores (consistent with Chen et al., 2017). We additionally found that mentions of strengths/weakness was positively associated with exam scores 
+(`r report.lmer.in.text(lmer_metacognition_completion_exploratory_df, "Strengths and Weaknesses")`),
+while mentions of social process was a negative predictor 
+(`r report.lmer.in.text(lmer_metacognition_completion_exploratory_df, "Social Processes")`;
+the previous study, Chen et al., 2017, did not find significant effects of these two themes). When prior achievement was added as a covariate to the model, mentions of exam format 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_exploratory_df, "Exam Format")`), 
+learning/understanding 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_exploratory_df, "Learning/Understanding")`),
+and strength/weaknesses 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_exploratory_df, "Strengths and Weaknesses")`) 
+were all still positively associated with average exam scores, however, social process was no longer associated with average exam score 
+(`r report.p.value(lmer_metacognition_completion_controlling_for_prior_exploratory_df["Social Processes", "p"])`). 
+Writing responses that exhibited greater metacognitive variety were also associated with higher average exam score 
+(`r report.lmer.in.text(lmer_metacognitive_variety_controlling_for_prior_exploratory_df, "Metacognitive Variety")`),
+controlling for average word count and prior achievement.
+
+:::
+::: {.not-text}
+#### Confirmatory Semesters [Last Five]
+
+
+```{r lmer-metacognition-confirmatory, echo=T, eval=T}
+lmer_metacognition_completion_confirmatory = avg_data_full %>%
+  filter(split_sem == "Confirm") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ exam_format_yn + learn_understand_yn + 
+         str_weak_yn + social_process_yn + avg_wc + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+lmer_metacognition_completion_confirmatory_df = data.frame(
+  row.names = c("Exam Format", "Learning/Understanding", "Strengths and Weaknesses", "Social Processes"),
+  b = c(lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Estimate"],
+        lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Estimate"],
+        lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Estimate"],
+        lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Estimate"]),
+  t = c(lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "t value"],
+        lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "t value"],
+        lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "t value"],
+        lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "t value"]),
+  ci.lb = 
+    c(lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Estimate"] - 
+        lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Estimate"] - 
+        lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Estimate"] - 
+        lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Estimate"] - 
+        lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Estimate"] + 
+        lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Estimate"] + 
+        lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Estimate"] + 
+        lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Estimate"] + 
+        lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "t value"])))*2)
+)
+
+
+
+# controlling for prior performance
+lmer_metacognition_completion_controlling_for_prior_confirmatory = avg_data_full %>%
+  filter(split_sem == "Confirm") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ exam_format_yn + learn_understand_yn + 
+         str_weak_yn + social_process_yn + avg_wc + 
+         scale(converted_SAT) + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+lmer_metacognition_completion_controlling_for_prior_confirmatory_df = data.frame(
+  row.names = c("Exam Format", "Learning/Understanding", "Strengths and Weaknesses", "Social Processes"),
+  b = c(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "Estimate"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "Estimate"]),
+  t = c(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "t value"],
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "t value"]),
+  ci.lb = 
+    c(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "Estimate"] - 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "Std. Error"] *
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "Estimate"] + 
+        lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["exam_format_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["learn_understand_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["str_weak_yn", "t value"])))*2,
+        (1-pnorm(abs(lmer_metacognition_completion_controlling_for_prior_confirmatory$coefficients["social_process_yn", "t value"])))*2)
+)
+
+
+# with "metacognitive variety" = sum of the 4 metacognitive variables
+lmer_metacognitive_variety_controlling_for_prior_confirmatory = avg_data_full %>%
+  filter(split_sem == "Confirm") %>%
+  filter(at_least_1_plan == 1) %>%
+  lmer(exam_score_avrg ~ metacog_variety + avg_wc + scale(converted_SAT) + 
+         (1|course_title:semester_number) + (1|course_title),
+       data=.) %>%
+  summary()
+
+
+lmer_metacognitive_variety_controlling_for_prior_confirmatory_df = data.frame(
+  row.names = c("Metacognitive Variety"),
+  b = c(lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "Estimate"]),
+  t = c(lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "t value"]),
+  ci.lb = 
+    c(lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "Estimate"] - 
+        lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "Estimate"] + 
+        lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_metacognitive_variety_controlling_for_prior_confirmatory$coefficients["metacog_variety", "t value"])))*2)
+)
+```
+
+
+Exam Format
+(b = `r lmer_metacognition_completion_confirmatory_df["Exam Format", "b"]`, 
+CI = [`r lmer_metacognition_completion_confirmatory_df["Exam Format", "ci.lb"]`, `r lmer_metacognition_completion_confirmatory_df["Exam Format", "ci.ub"]`],
+t = `r lmer_metacognition_completion_confirmatory_df["Exam Format", "t"]`,
+`r report.p.value(lmer_metacognition_completion_confirmatory_df["Exam Format", "p"])`). 
+
+Learning/Understanding
+(b = `r lmer_metacognition_completion_confirmatory_df["Learning/Understanding", "b"]`, 
+CI = [`r lmer_metacognition_completion_confirmatory_df["Learning/Understanding", "ci.lb"]`, `r lmer_metacognition_completion_confirmatory_df["Learning/Understanding", "ci.ub"]`],
+t = `r lmer_metacognition_completion_confirmatory_df["Learning/Understanding", "t"]`,
+`r report.p.value(lmer_metacognition_completion_confirmatory_df["Learning/Understanding", "p"])`). 
+
+Strengths and Weaknesses
+(b = `r lmer_metacognition_completion_confirmatory_df["Strengths and Weaknesses", "b"]`, 
+CI = [`r lmer_metacognition_completion_confirmatory_df["Strengths and Weaknesses", "ci.lb"]`, `r lmer_metacognition_completion_confirmatory_df["Strengths and Weaknesses", "ci.ub"]`],
+t = `r lmer_metacognition_completion_confirmatory_df["Strengths and Weaknesses", "t"]`,
+`r report.p.value(lmer_metacognition_completion_confirmatory_df["Strengths and Weaknesses", "p"])`). 
+
+Social Processes
+(b = `r lmer_metacognition_completion_confirmatory_df["Social Processes", "b"]`, 
+CI = [`r lmer_metacognition_completion_confirmatory_df["Social Processes", "ci.lb"]`, `r lmer_metacognition_completion_confirmatory_df["Social Processes", "ci.ub"]`],
+t = `r lmer_metacognition_completion_confirmatory_df["Social Processes", "t"]`,
+`r report.p.value(lmer_metacognition_completion_confirmatory_df["Social Processes", "p"])`). 
+
+:::
+::: {.text}
+
+> In the Confirmatory partition, consistent with the Exploratory partition analysis, we again found that mentions of exam format 
+(`r report.lmer.in.text(lmer_metacognition_completion_confirmatory_df, "Exam Format")`),
+learning/understanding 
+(`r report.lmer.in.text(lmer_metacognition_completion_confirmatory_df, "Learning/Understanding")`),
+and strengths/weakness 
+(`r report.lmer.in.text(lmer_metacognition_completion_confirmatory_df, "Strengths and Weaknesses")`)
+were positively associated with exam scores. Inconsistent with the Exploratory partition analysis, mentions of social process was no longer negatively associated with average exam score, but instead was not significant 
+(`r report.lmer.in.text(lmer_metacognition_completion_confirmatory_df, "Social Processes")`).
+When prior achievement was added to the model, mentions of exam format 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_confirmatory_df, "Exam Format")`),
+learning/understanding 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_confirmatory_df, "Learning/Understanding")`),
+and strength/weaknesses 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_confirmatory_df, "Strengths and Weaknesses")`) 
+were all still positively associated with average exam scores, while social process was now positively associated with average exam scores 
+(`r report.lmer.in.text(lmer_metacognition_completion_controlling_for_prior_confirmatory_df, "Social Processes")`).
+Consistent with the Exploratory partition, mentioning a greater metacognitive variety was associated with higher average exam score 
+(`r report.lmer.in.text(lmer_metacognitive_variety_controlling_for_prior_confirmatory_df, "Metacognitive Variety")`)
+when controlling for average word count and prior achievement.
+
+
+ 
+> Thus, by examining students’ open-ended responses, we found evidence that anticipating the specific exam format, carefully thinking through each resource’s impact on learning and understanding, and contextualizing the use of various resources in light of one’s own strengths and weaknesses, were all significantly associated with larger effects. These all point to important steps in the metacognitive process of self-knowledge, task knowledge, and matching one’s resources and strategies to the task demands (Flavell, 1979). The theme that produced inconsistent findings was social processes, where students mentioned learning from peers (e.g., study groups) or instructors. The lack of consistent findings may be due to substantial heterogeneity in help-seeking (which is only helpful when it is used appropriately; Fan & Lin, 2023; Karabenick, 2003) as well as the effectiveness of social learning resources for students (for instance, study groups are very effective for some but may be distracting for others, and in some cases even give a misleading sense of preparedness since one’s weaknesses could be made up by peers during study sessions).
+
+
+
+
+#### Metacognition Exploratory-Confirmatory Graph
+
+```{r metacognition-exploratory-confirmatory-graph, echo=T, eval=T, fig.width=6.5, fig.height=3.5}
+
+metacognition_graph_df = data.frame(
+  theme = rep(c("Exam Format", "Learning/Understanding", 
+                           "Strengths/Weaknesses", "Social Processes"), 2),
+  semesters = rep(c("Exploratory", "Confirmatory"), each=4),
+  coefficient = 
+    c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Estimate"],
+      lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Estimate"],
+      lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Estimate"],
+      lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Estimate"],
+      lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Estimate"],
+      lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Estimate"],
+      lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Estimate"],
+      lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Estimate"]
+  ),
+  se = 
+    c(lmer_metacognition_completion_exploratory$coefficients["exam_format_yn", "Std. Error"],
+      lmer_metacognition_completion_exploratory$coefficients["learn_understand_yn", "Std. Error"],
+      lmer_metacognition_completion_exploratory$coefficients["str_weak_yn", "Std. Error"],
+      lmer_metacognition_completion_exploratory$coefficients["social_process_yn", "Std. Error"],
+      lmer_metacognition_completion_confirmatory$coefficients["exam_format_yn", "Std. Error"],
+      lmer_metacognition_completion_confirmatory$coefficients["learn_understand_yn", "Std. Error"],
+      lmer_metacognition_completion_confirmatory$coefficients["str_weak_yn", "Std. Error"],
+      lmer_metacognition_completion_confirmatory$coefficients["social_process_yn", "Std. Error"]
+    )) %>%
+  mutate(
+    ci = 1.96 * se,
+    theme = factor(theme, 
+                   levels = c("Exam Format", "Learning/Understanding", 
+                              "Strengths/Weaknesses", "Social Processes")),
+    semesters = factor(semesters, levels=c("Exploratory", "Confirmatory"))
+  )
+
+
+metacognition_graph_df %>% 
+  ggplot(aes(x = theme, y = coefficient, 
+             color = fct_rev(semesters), shape = fct_rev(semesters))) + 
+  geom_hline(yintercept = 0.0, linetype="dashed", 
+             linewidth = 0.5, alpha = 1, color = "black") +
+  geom_point(position=position_dodge(width=.2)) +
+  geom_errorbar(aes(ymin = coefficient-ci, ymax = coefficient+ci), 
+                width=.1,
+                position=position_dodge(width=.2)) +
+  scale_x_discrete(limits=rev(levels(metacognition_graph_df$theme))) +
+  xlab("Theme") + ylab("Coefficient Predicting Exam Score") +
+  scale_color_manual(name = "Data Partition", values = c("grey40", "black")) + 
+  scale_shape_discrete(name = "Data Partition") +
+  coord_flip() +
+  my_theme
+# 6.5 x 3.5
+```
+
+
+> <b>Figure 3. Metacognitive processes underlying the effectiveness of the Exam Playbook.</b> Effect Sizes of mentioning the various themes when filling in the “Purpose” component; Thematic analytic results are shown for both Exploratory and Confirmatory partitions of our dataset. Error bars indicate 95% confidence intervals. 
+
+# The Exam Playbook was even more effective during Covid-impacted semesters.
+
+> The extended period of data collection in this study (9 semesters from Fall 2018–Fall 2022 inclusive) meant that we were in a unique position to examine how the intervention worked during an exogeneous shock to learning, akin to a natural experiment. The Covid-19 pandemic impacted learning starting from the 4th semester in our sample (Winter 2020) through the 6th semester (Winter 2021). When learning procedures and resources changed rapidly and dramatically during Covid, many students were thrown into situations in which they needed to think carefully about what resources might be useful for their learning, and to plan out how to invest their time and effort effectively. At the same time, many changes also made life more challenging and school less motivating. The challenges that these changes brought about may have made it less likely for students to be intentional and strategic about their learning. Perhaps the Exam Playbook, designed to promote strategic resource use would be even more effective during such a time.
+> 
+> We divided the 9 semesters in our sample into 3 equally-sized “phases” of 3 semesters each: Pre-Covid (Fall 2018, Winter 2019, Fall 2019), During-Covid when educational activities at the university were immensely impacted (Winter 2020, Fall 2020, Winter 2021), and Post-Covid when classes were returning to normalcy (Fall 2021, Winter 2022, Fall 2022).
+
+:::
+::: {.not-text}
+The following table provides a summary across classes within each Covid phase.
+
+```{r covid-playbook-use-table-by-covid-phase, echo = T, eval=T}
+pb_usage_by_covid_phase = pb_usage_by_course_semester %>% 
+  group_by(covid_phase) %>%
+  summarize(mean_uptake = round(mean(prop)*100, 1),
+            SD_uptake = round(sd(prop)*100, 1), 
+            min_uptake = round(min(prop)*100, 1),
+            max_uptake = round(max(prop)*100, 1),
+            total_students = sum(number_of_students),
+            .groups="drop_last") %>% ungroup()
+
+pb_usage_total = pb_usage_by_course_semester %>% 
+  summarize(mean_uptake = round(mean(prop)*100, 1),
+            SD_uptake = round(sd(prop)*100, 1), 
+            min_uptake = round(min(prop)*100, 1),
+            max_uptake = round(max(prop)*100, 1),
+            total_students = sum(number_of_students),
+            .groups="drop_last") %>% mutate(covid_phase = "All")
+
+datatable(bind_rows(pb_usage_by_covid_phase,
+                    pb_usage_total), rownames = FALSE, 
+          options = list(dom = 't')) %>% 
+  formatRound(columns=c('mean_uptake', 'SD_uptake'), digits=1)
+```
+
+
+When modeling the moderation of Exam Playbook use by Covid phase, we used a generalized mixed-effects linear model:
+
+> glmer(used_playbook ~ covid_phase + (1|course) + (1|course:semester))
+
+
+```{r covid-playbook-usage-lmer, echo=T, eval=T}
+# note: (`used_playbook` = `at_least_1_plan`, `course` = `course_title`)
+
+lmer_pb_use_covid <- data_graded %>% mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  glmer(at_least_1_plan ~  covid_phase +
+         (1|course_title:semester_number) + (1|course_title), family="binomial", data=.) %>%
+  summary()
+
+#lmer_pb_use
+printCoefmat(coef(lmer_pb_use_covid))
+
+# ## differences in uptake
+# data_graded %>%
+#   group_by(course_title, covid_phase, semester_number) %>%
+#   summarise(
+#     total = n(),
+#     playbook_users = sum(at_least_1_plan),
+#     .groups = "drop_last"
+#   ) %>%
+#   mutate(percentage_uptake = round(100 * playbook_users / total, 1),
+#          covid_phase = fct_relevel(covid_phase, "During")) %>%
+#   lmer(percentage_uptake ~ covid_phase + (1|course_title), data = . ) %>%
+#   summary()
+
+
+pb_usage_by_course_semester_Pre = pb_usage_by_course_semester %>% filter(covid_phase=="Pre")
+pb_usage_by_course_semester_During = pb_usage_by_course_semester %>% filter(covid_phase=="During")
+pb_usage_by_course_semester_Post = pb_usage_by_course_semester %>% filter(covid_phase=="Post")
+
+
+# taken out from text:
+#
+# 
+# > Did students’ use of the Exam Playbook change during the pandemic? Yes. Pre-Covid, 
+# `r mean(pb_usage_by_course_semester_Pre$percentage_uptake_rounded)`% (sd = `r sd(pb_usage_by_course_semester_Pre$percentage_uptake_rounded)`%; range: 
+# `r min(pb_usage_by_course_semester_Pre$percentage_uptake_rounded)` - `r max(pb_usage_by_course_semester_Pre$percentage_uptake_rounded)`) 
+# of `r data_graded %>% filter(covid_phase=="Pre") %>% nrow()` students voluntarily engaged with the intervention. During Covid, usage remained the same `r mean(pb_usage_by_course_semester_During$percentage_uptake_rounded)`% (sd = `r sd(pb_usage_by_course_semester_During$percentage_uptake_rounded)`%; range: 
+# `r min(pb_usage_by_course_semester_During$percentage_uptake_rounded)` - `r max(pb_usage_by_course_semester_During$percentage_uptake_rounded)`) of `r data_graded %>% filter(covid_phase=="During") %>% nrow()`students voluntarily engaged with the intervention. Post-Covid, Exam Playbook usage increased: `r mean(pb_usage_by_course_semester_Post$percentage_uptake_rounded)`% (sd = `r sd(pb_usage_by_course_semester_Post$percentage_uptake_rounded)`%; range: 
+# `r min(pb_usage_by_course_semester_Post$percentage_uptake_rounded)` - `r max(pb_usage_by_course_semester_Post$percentage_uptake_rounded)`) of `r data_graded %>% filter(covid_phase=="Post") %>% nrow()` students used the intervention. The difference between Pre- and During-Covid use is not statistically significant (`r report.p.value(lmer_pb_use_covid$coefficients["covid_phasePre","Pr(>|z|)"])`), while the difference between During- and Post-Covid use of the Exam Playbook (log Odds Ratio=`r lmer_pb_use_covid$coefficients["covid_phasePost","Estimate"]`, z=`r lmer_pb_use_covid$coefficients["covid_phasePost","z value"]`, `r report.p.value(lmer_pb_use_covid$coefficients["covid_phasePost","Pr(>|z|)"])``). In short, there was no initial impact on the usage of the Exam Playbook during the pandemic, and it is only in the post-pandemic semesters where usage began to increase. Thus, even though students were likely experiencing more stressors during the pandemic, straining their self-regulatory capacities, this did not impact their usage of the Exam Playbook, compared to Pre-Covid semesters. 
+
+```
+
+The following plot is plotting USAGE, and is not in the paper. 
+
+
+```{r covid-plotting-class-semester-level-usage, fig.height = 4, fig.width = 8, echo=T, eval=T}
+# plotting usage graph
+usage_meta_summary <- 
+  rma(yi = prop, sei = se_prop, data = (pb_usage_by_course_semester %>% filter(covid_phase=="During")))
+
+usage_meta_preBase_summary <- 
+  rma(yi = prop, sei = se_prop, data = (pb_usage_by_course_semester %>% filter(covid_phase=="Pre")))
+
+usage_meta_postBase_summary <- 
+  rma(yi = prop, sei = se_prop, data = (pb_usage_by_course_semester %>% filter(covid_phase=="Post")))
+
+
+# plot helpers
+pre_covid_usage.plothelp <- data.frame(
+  "y.diamond" = c(
+    usage_meta_preBase_summary$ci.lb[1],
+    usage_meta_preBase_summary$b[1],
+    usage_meta_preBase_summary$ci.ub[1],
+    usage_meta_preBase_summary$b[1]),
+  "x.diamond" = c(
+    10,
+    10 + 0.1,
+    10,
+    10 - 0.1)
+)
+
+during_covid_usage.plothelp <- data.frame(
+  "y.diamond" = c(
+    usage_meta_summary$ci.lb[1],
+    usage_meta_summary$b[1],
+    usage_meta_summary$ci.ub[1],
+    usage_meta_summary$b[1]),
+  "x.diamond" = c(
+    11,
+    11 + 0.1,
+    11,
+    11 - 0.1)
+)
+
+post_covid_usage.plothelp <- data.frame(
+  "y.diamond" = c(
+    usage_meta_postBase_summary$ci.lb[1],
+    usage_meta_postBase_summary$b[1],
+    usage_meta_postBase_summary$ci.ub[1],
+    usage_meta_postBase_summary$b[1]),
+  "x.diamond" = c(
+    12,
+    12 + 0.1,
+    12,
+    12 - 0.1)
+)
+
+
+
+# plot helpers
+pb_usage_by_course_semester$semester_number = 
+  as.numeric(factor(pb_usage_by_course_semester$semester,
+                    levels=c("FA2018", "WN2019", "FA2019",
+                             "WN2020", "FA2020", "WN2021",
+                             "FA2021", "WN2022", "FA2022"),
+                    labels=c(1:9)))
+
+overall.usage.graph <- 
+  ggplot(pb_usage_by_course_semester, aes(x = semester_number, y = prop)) + 
+  #
+  geom_hline(yintercept = 0, color="grey") +
+  # adding covid semester shading
+  annotate("rect", xmin = 3.5, xmax = 6.5, ymin = -2, ymax = 2,
+           alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = 10.5, xmax = 11.5, ymin = -2, ymax = 2,
+           alpha = .3, fill = "grey70") +
+  # add data points for individual courses
+  geom_point(aes(color = course_title, group = course_title), 
+             size = 3, alpha = .3, position=position_dodge(width=.3)) + 
+  geom_line(aes(color = course_title, group = course_title), alpha=.3,
+            position=position_dodge(width=.3)) +
+  geom_errorbar(aes(ymin = prop - 1.96*se_prop, ymax = prop + 1.96*se_prop,
+                    color = course_title, group = course_title),
+                width = .2, alpha=.3, position=position_dodge(width=.3)) + 
+  
+  # axis and legend labels
+  scale_color_discrete(name = "Course") +
+  scale_x_continuous(breaks = c(1:9, 10:12), 
+                     labels = c("FA2018", "WN2019", "FA2019",
+                                "WN2020", "FA2020", "WN2021",
+                                "FA2021", "WN2022", "FA2022",
+                                "Pre-\nCovid", "During\nCovid", "Post-\nCovid")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  ## including a "separating line"
+  geom_vline(xintercept = 9.5, lty = 2) +
+  geom_polygon(data = pre_covid_usage.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  geom_polygon(data = during_covid_usage.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  geom_polygon(data = post_covid_usage.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  
+  xlab("Semester") + ylab("Usage of Exam Playbook") + theme_bw() + 
+  theme(legend.position = "top",
+        legend.title = element_text(size=14),
+        legend.text = element_text(size=10),
+        axis.title = element_text(size=14),
+        axis.text.x = element_text(size=10),
+        axis.text.y = element_text(size=14),
+        panel.grid.minor = element_blank()) 
+
+overall.usage.graph
+
+```
+
+
+### Calculating playbook effectiveness within covid phases
+
+```{r covid-calculate-effects-for-each-class-by-covid-phase, echo=T, eval=T}
+
+# pb_condition.effect is calculated in a chunk above
+
+# Getting the average effect for each covid_phase
+pb_condition.effect.pre_covid.summary <- 
+  rma(yi = estimate, sei = se, data = (pb_condition.effect %>% filter(covid_phase=="Pre")))
+
+pb_condition.effect.pre_covid.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, 
+      data = (pb_condition.effect %>% filter(covid_phase=="Pre")))
+
+pb_condition.effect.during_covid.summary <- 
+  rma(yi = estimate, sei = se, data = (pb_condition.effect %>% filter(covid_phase=="During")))
+
+pb_condition.effect.during_covid.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, 
+      data = (pb_condition.effect %>% filter(covid_phase=="During")))
+
+pb_condition.effect.post_covid.summary <- 
+  rma(yi = estimate, sei = se, data = (pb_condition.effect %>% filter(covid_phase=="Post")))
+
+pb_condition.effect.post_covid.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, 
+      data = (pb_condition.effect %>% filter(covid_phase=="Post")))
+
+
+# Getting the average effect for each covid_phase
+effectiveness_table_by_phase = data.frame(
+  row.names = c("Pre-Covid", "During Covid", "Post-Covid"),
+  phase = c("Pre-Covid", "During Covid", "Post-Covid"),
+  es = c(
+    pb_condition.effect.pre_covid.summary$b[1],
+    pb_condition.effect.during_covid.summary$b[1],
+    pb_condition.effect.post_covid.summary$b[1]),
+  es_se = c(
+    pb_condition.effect.pre_covid.summary$se[1],
+    pb_condition.effect.during_covid.summary$se[1],
+    pb_condition.effect.post_covid.summary$se[1]),
+  es_ci = c(
+    paste(format(pb_condition.effect.pre_covid.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.pre_covid.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.during_covid.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.during_covid.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.post_covid.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.post_covid.summary$ci.ub[1], digits=3), sep=", ")
+  ),
+  es_z = c(
+    pb_condition.effect.pre_covid.summary$zval[1],
+    pb_condition.effect.during_covid.summary$zval[1],
+    pb_condition.effect.post_covid.summary$zval[1]
+  ),
+  es_p = c(
+    pb_condition.effect.pre_covid.summary$pval[1],
+    pb_condition.effect.during_covid.summary$pval[1],
+    pb_condition.effect.post_covid.summary$pval[1]
+  ),
+  standardized_es = c(
+    pb_condition.effect.pre_covid.standardized.summary$b[1],
+    pb_condition.effect.during_covid.standardized.summary$b[1],
+    pb_condition.effect.post_covid.standardized.summary$b[1]
+  ),
+  standardized_es_se = c(
+    pb_condition.effect.pre_covid.standardized.summary$se[1],
+    pb_condition.effect.during_covid.standardized.summary$se[1],
+    pb_condition.effect.post_covid.standardized.summary$se[1]
+  ),
+  standardized_es_ci = c(
+    paste(format(pb_condition.effect.pre_covid.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.pre_covid.standardized.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.during_covid.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.during_covid.standardized.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.post_covid.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.post_covid.standardized.summary$ci.ub[1], digits=3), sep=", ")
+  )
+  )
+
+datatable(effectiveness_table_by_phase, rownames = FALSE,
+          options = list(dom = 't')) %>% 
+  formatRound(columns=c('es', 'es_se', 'es_ci', 'es_z', 'es_p', 
+                        "standardized_es", "standardized_es_se"), 
+              digits=3)
+
+```
+
+
+To compute differences in Exam Playbook effectiveness between different Covid phases, we conducted a linear mixed-effects model using the lme4 package in R. We ran the following model over the entire dataset:
+
+`exam_score_avrg ~ at_least_1_plan * covid_phase + (1|course_title:semester_number) + (1|course_title)`
+
+We have: 
+
+```{r covid-analyzing-subgroup-differences-lmer, echo=T, eval=T}
+lmer_pb_effect_covid <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  lmer(
+    exam_score_avrg ~ at_least_1_plan * covid_phase + 
+      (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+# FOR PRE-POST
+lmer_pb_effect_covid_releveled <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "Post")) %>%
+  lmer(
+    exam_score_avrg ~ at_least_1_plan * covid_phase + 
+      (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+
+# printCoefmat(coef(lmer_pb_effect_covid))
+
+lmer_pb_effect_covid_df = data.frame(
+  row.names = c("Pre--During", "Post--During", "Pre--Post"),
+  b = c(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "Estimate"],
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "Estimate"],
+        lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"]),
+  t = c(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "t value"],
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "t value"],
+        lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "t value"]),
+  ci.lb = 
+    c(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] - 
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "Estimate"] - 
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] - 
+        lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] + 
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "Estimate"] + 
+        lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] + 
+        lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePre", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_covid$coefficients["at_least_1_plan:covid_phasePost", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_covid_releveled$coefficients["at_least_1_plan:covid_phasePre", "t value"])))*2)
+)
+
+
+## with standardized exam score, for cohen's d
+lmer_pb_effect_standardized <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  lmer(
+    exam_score_avrg_standardized ~ at_least_1_plan * covid_phase + 
+      (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+# printCoefmat(coef(lmer_pb_effect_standardized))
+
+```
+
+Pre -- During
+(b = `r lmer_pb_effect_covid_df["Pre--During", "b"]`, 
+CI = [`r lmer_pb_effect_covid_df["Pre--During", "ci.lb"]`, `r lmer_pb_effect_covid_df["Pre--During", "ci.ub"]`],
+t = `r lmer_pb_effect_covid_df["Pre--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_df["Pre--During", "p"])`). 
+
+Post -- During
+(b = `r lmer_pb_effect_covid_df["Post--During", "b"]`, 
+CI = [`r lmer_pb_effect_covid_df["Post--During", "ci.lb"]`, `r lmer_pb_effect_covid_df["Post--During", "ci.ub"]`],
+t = `r lmer_pb_effect_covid_df["Post--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_df["Post--During", "p"])`). 
+
+Pre -- Post
+(b = `r lmer_pb_effect_covid_df["Pre--Post", "b"]`, 
+CI = [`r lmer_pb_effect_covid_df["Pre--Post", "ci.lb"]`, `r lmer_pb_effect_covid_df["Pre--Post", "ci.ub"]`],
+t = `r lmer_pb_effect_covid_df["Pre--Post", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_df["Pre--Post", "p"])`). 
+
+:::
+::: {.text}
+
+> *Pre-Covid*, students who used the Exam Playbook performed an average of 
+`r effectiveness_table_by_phase["Pre-Covid", "es"]` percentage points 
+([`r effectiveness_table_by_phase["Pre-Covid", "es_ci"]`], z = `r effectiveness_table_by_phase["Pre-Covid", "es_z"]` 
+`r report.p.value(effectiveness_table_by_phase["Pre-Covid", "es_p"])`) better on their exams than students who did not use it, corresponding to a standardized effect size, Cohen’s d, of 
+`r effectiveness_table_by_phase["Pre-Covid", "standardized_es"]`. As mentioned, this is similar to—and essentially replicates—a previous study with 12,065 students (Chen et al., 2022), which found an effect of d = 0.18, and which occurred during the academic year just prior (Fall 2017–Winter 2018). This gives us confidence that the Pre-Covid phase did indeed serve as a good “comparison baseline” in which the Exam Playbook is reliably effective.
+>
+> *During Covid*, in the middle of the uncertainty surrounding all the changes to learning, using the Exam Playbook was associated with an even larger improvement of 
+`r effectiveness_table_by_phase["During Covid", "es"]` percentage points 
+([`r effectiveness_table_by_phase["During Covid", "es_ci"]`], z = `r effectiveness_table_by_phase["During Covid", "es_z"]`, 
+`r report.p.value(effectiveness_table_by_phase["During Covid", "es_p"])`), corresponding to 
+d = `r effectiveness_table_by_phase["During Covid", "standardized_es"]`. 
+This is a substantial, statistically significant 63% increase in the standardized effect size
+(difference in effect sizes b = `r lmer_pb_effect_covid_df["Pre--During", "b"]`, 
+[`r lmer_pb_effect_covid_df["Pre--During", "ci.lb"]`, `r lmer_pb_effect_covid_df["Pre--During", "ci.ub"]`],
+t = `r lmer_pb_effect_covid_df["Pre--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_df["Pre--During", "p"])`), compared to *Pre-Covid*. 
+>
+> As expected, when learning returned to “normal” in the *Post-Covid* phase, the effectiveness of the Exam Playbook returned to a very similar value as *Pre-Covid*: 
+`r effectiveness_table_by_phase["Post-Covid", "es"]` percentage points 
+([`r effectiveness_table_by_phase["Post-Covid", "es_ci"]`], z = `r effectiveness_table_by_phase["Post-Covid", "es_z"]`, `r report.p.value(effectiveness_table_by_phase["Post-Covid", "es_p"])`), or d = `r effectiveness_table_by_phase["Post-Covid", "standardized_es"]`
+--- 
+significantly lower than *During-Covid*, 
+(differences in effect size b = `r lmer_pb_effect_covid_df["Post--During", "b"]`, 
+CI = [`r lmer_pb_effect_covid_df["Post--During", "ci.lb"]`, `r lmer_pb_effect_covid_df["Post--During", "ci.ub"]`],
+t = `r lmer_pb_effect_covid_df["Post--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_df["Post--During", "p"])`). and not significantly different from *Pre-Covid* (`r report.p.value(lmer_pb_effect_covid_df["Pre--Post", "p"])`). 
+
+
+```{r covid-plotting-class-semester-level-effect-sizes, fig.height = 5.5, fig.width = 8, echo=T, eval=T}
+# plotting class-semester-level-effect-sizes
+
+# calculating a summary by semester
+pb_condition.effect_by_semester = pb_condition.effect %>% 
+  select(semester, semester_number, covid_phase, is_covid_semester) %>% 
+  distinct() %>% # just making 1 row per semester 
+  mutate(estimate = NA, se = NA, standardized_estimate = NA, standardized_se = NA) %>%
+  arrange(semester)
+
+for(this_row in c(1:nrow(pb_condition.effect_by_semester))) {
+  this_semester = pb_condition.effect_by_semester$semester[this_row]
+  this_subset = pb_condition.effect %>% filter(semester == this_semester)
+  
+  temp.effect.summary <- rma(yi = estimate, sei = se, data = this_subset)
+    
+  pb_condition.effect_by_semester$estimate[this_row] = temp.effect.summary$b[1]
+  pb_condition.effect_by_semester$se[this_row] = temp.effect.summary$se[1]
+
+  temp.effect.standardized.summary <- 
+  rma(yi = standardized_estimate, sei = standardized_se, data = this_subset)
+
+  pb_condition.effect_by_semester$standardized_estimate[this_row] =
+    temp.effect.standardized.summary$b[1]
+  pb_condition.effect_by_semester$standardized_se[this_row] =
+    temp.effect.standardized.summary$se[1]
+}
+
+# plot helpers
+pre_covid_condition.effect.plothelp <- data.frame(
+  "y.diamond" = c(
+    pb_condition.effect.pre_covid.summary$ci.lb[1],
+    pb_condition.effect.pre_covid.summary$b[1],
+    pb_condition.effect.pre_covid.summary$ci.ub[1],
+    pb_condition.effect.pre_covid.summary$b[1]),
+  "x.diamond" = c(
+    10,
+    10 + 0.1,
+    10,
+    10 - 0.1)
+)
+
+during_covid_condition.effect.plothelp <- data.frame(
+  "y.diamond" = c(
+    pb_condition.effect.during_covid.summary$ci.lb[1],
+    pb_condition.effect.during_covid.summary$b[1],
+    pb_condition.effect.during_covid.summary$ci.ub[1],
+    pb_condition.effect.during_covid.summary$b[1]),
+  "x.diamond" = c(
+    11,
+    11 + 0.1,
+    11,
+    11 - 0.1)
+)
+
+post_covid_condition.effect.plothelp <- data.frame(
+  "y.diamond" = c(
+    pb_condition.effect.post_covid.summary$ci.lb[1],
+    pb_condition.effect.post_covid.summary$b[1],
+    pb_condition.effect.post_covid.summary$ci.ub[1],
+    pb_condition.effect.post_covid.summary$b[1]),
+  "x.diamond" = c(
+    12,
+    12 + 0.1,
+    12,
+    12 - 0.1)
+)
+
+
+overall.covid.meta.graph <- pb_condition.effect %>%
+  mutate(course_title = 
+           factor(course_title,
+                  levels = c("BIOLOGY171", "CHEM130", 
+                             "ECON101A", "ECON101B",
+                             "EECS183", "ENGR101", 
+                             "MATH105", "PHYSICS140",
+                             "STATS250A", "STATS250B", "STATS250C"),
+                  labels = c("Biology", "Chemistry", 
+                             "Economics_A", "Economics_B",
+                             "Computer Science", "Engineering", 
+                             "Math", "Physics",
+                             "Statistics_A", "Statistics_B",
+                             "Statistics_C"))) %>%
+  ggplot(aes(x = semester_number, y = estimate)) + 
+  #
+  geom_hline(yintercept = 0, color="grey") +
+  # adding covid semester shading
+  annotate("rect", xmin = 3.5, xmax = 6.5, 
+           ymin = -20, ymax = 20,
+           alpha = .3, fill = "grey70") +
+  annotate("rect", xmin = 10.5, xmax = 11.5, 
+           ymin = -20, ymax = 20,
+           alpha = .3, fill = "grey70") +
+  # add data points for individual courses
+  geom_point(aes(color = course_title, group = course_title), 
+             size = 3, alpha = .3, 
+             position=position_dodge(width=.3)) + 
+  geom_line(aes(color = course_title, group = course_title), 
+            alpha=.3, position=position_dodge(width=.3)) +
+  geom_errorbar(aes(ymin = estimate - 1.96*se, 
+                    ymax = estimate + 1.96*se,
+                    color = course_title, group = course_title),
+                width = .2, alpha=.3, 
+                position=position_dodge(width=.3)) + 
+  
+  # axis and legend labels
+  scale_color_discrete(name = "Course") +
+  scale_x_continuous(breaks = c(1:9, 10:12), 
+                  labels = c("FA2018", "WN2019", "FA2019",
+                             "WN2020", "FA2020", "WN2021",
+                             "FA2021", "WN2022", "FA2022",
+                             "Pre-\nCovid", "During\nCovid",
+                             "Post-\nCovid")) +
+  coord_cartesian(ylim = c(min(pb_condition.effect$estimate)-1,
+                           max(pb_condition.effect$estimate)+1)) +
+  # plotting meta-analytic effects, 
+  geom_point(data=pb_condition.effect_by_semester, size=5, shape=18) +
+  geom_line(data=pb_condition.effect_by_semester) +
+  geom_errorbar(data=pb_condition.effect_by_semester, 
+                aes(ymin = estimate - 1.96*se, 
+                    ymax = estimate + 1.96*se), width=.2) +
+  ## including a "separating line"
+  geom_vline(xintercept = 9.5, lty = 2) +
+  geom_polygon(data = pre_covid_condition.effect.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  geom_polygon(data = during_covid_condition.effect.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  geom_polygon(data = post_covid_condition.effect.plothelp,
+               aes(x = x.diamond, y = y.diamond)) +
+  
+  xlab("Semester") + 
+  ylab("Difference in Average Exam Score (percentage points)") + 
+  theme_bw() + 
+  theme(legend.position = "top",
+        legend.title = element_text(size=14),
+        legend.text = element_text(size=10),
+        axis.title = element_text(size=14),
+        axis.text.x = element_text(size=10),
+        axis.text.y = element_text(size=14),
+        panel.grid.minor = element_blank()) 
+
+overall.covid.meta.graph
+# 8 by 5.5
+```
+
+
+> <b>Figure 4. Effectiveness of the Exam Playbook During Covid by Semester and Course</b>. Difference in Average Exam Score by Semester and Course (Left Panel) For Students who Used the Exam Playbook versus Students who did not. Meta-Analytic Effects are bolded diamonds, while individual circles represent individual courses. Error bars indicate 95% confidence intervals. Pre-, During, and Post-Covid Semesters are indicated by shaded background, and the right panel summarizes the meta-analytic effects during each of these phases, with the height of the diamond indicating 95% confidence intervals.
+
+
+```{r covid-controlling-for-prior-performance, echo = T, eval=T}
+### Controlling for prior performance (SAT+ACT)
+
+
+# pb_condition.effect_controllingForPriorPerf calculated in an above chunk
+
+pb_condition.effect.pre_covid_controllingForPriorPerf.summary <-
+  rma(yi = estimate, sei = se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="Pre")))
+
+pb_condition.effect.pre_covid_controllingForPriorPerf.standardized.summary <-
+  rma(yi = standardized_estimate, sei = standardized_se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="Pre")))
+
+pb_condition.effect.during_covid_controllingForPriorPerf.summary <-
+  rma(yi = estimate, sei = se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="During")))
+
+pb_condition.effect.during_covid_controllingForPriorPerf.standardized.summary <-
+  rma(yi = standardized_estimate, sei = standardized_se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="During")))
+
+pb_condition.effect.post_covid_controllingForPriorPerf.summary <-
+  rma(yi = estimate, sei = se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="Post")))
+
+pb_condition.effect.post_covid_controllingForPriorPerf.standardized.summary <-
+  rma(yi = standardized_estimate, sei = standardized_se, data =
+        (pb_condition.effect_controllingForPriorPerf %>% 
+           filter(covid_phase=="Post")))
+
+# Getting the average effect for each covid_phase
+effectiveness_table_by_phase_controllingForPriorPerf = data.frame(
+  row.names = c("Pre-Covid", "During Covid", "Post-Covid"),
+  phase = c("Pre-Covid", "During Covid", "Post-Covid"),
+  es = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.summary$b[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.summary$b[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.summary$b[1]),
+  es_se = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.summary$se[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.summary$se[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.summary$se[1]),
+  es_ci = c(
+    paste(format(pb_condition.effect.pre_covid_controllingForPriorPerf.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.pre_covid_controllingForPriorPerf.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.during_covid_controllingForPriorPerf.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.during_covid_controllingForPriorPerf.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.post_covid_controllingForPriorPerf.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.post_covid_controllingForPriorPerf.summary$ci.ub[1], digits=3), sep=", ")
+  ),
+  es_z = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.summary$zval[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.summary$zval[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.summary$zval[1]
+  ),
+  es_p = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.summary$pval[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.summary$pval[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.summary$pval[1]
+  ),
+  standardized_es = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.standardized.summary$b[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.standardized.summary$b[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.standardized.summary$b[1]
+  ),
+  standardized_es_se = c(
+    pb_condition.effect.pre_covid_controllingForPriorPerf.standardized.summary$se[1],
+    pb_condition.effect.during_covid_controllingForPriorPerf.standardized.summary$se[1],
+    pb_condition.effect.post_covid_controllingForPriorPerf.standardized.summary$se[1]
+  ),
+  standardized_es_ci = c(
+    paste(format(pb_condition.effect.pre_covid_controllingForPriorPerf.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.pre_covid_controllingForPriorPerf.standardized.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.during_covid_controllingForPriorPerf.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.during_covid_controllingForPriorPerf.standardized.summary$ci.ub[1], digits=3), sep=", "),
+    paste(format(pb_condition.effect.post_covid_controllingForPriorPerf.standardized.summary$ci.lb[1], digits=3),
+          format(pb_condition.effect.post_covid_controllingForPriorPerf.standardized.summary$ci.ub[1], digits=3), sep=", ")
+  )
+  )
+
+datatable(effectiveness_table_by_phase_controllingForPriorPerf, 
+          rownames = FALSE,
+          options = list(dom = 't')) %>%
+  formatRound(columns=c('es', 'es_se', 
+                        "standardized_es", "standardized_es_se"), digits=3)
+
+
+
+lmer_pb_effect_controllingForPriorPerf <- data_graded %>%
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase + converted_SAT +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+#printCoefmat(coef(lmer_pb_effect_controllingForPriorPerf))
+
+# FOR PRE-POST
+lmer_pb_effect_controllingForPriorPerf_releveled <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "Post")) %>%
+  lmer(
+    exam_score_avrg ~ at_least_1_plan * covid_phase + converted_SAT +
+      (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+
+lmer_pb_effect_covid_controllingForPriorPerf_df = data.frame(
+  row.names = c("Pre--During", "Post--During", "Pre--Post"),
+  b = c(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "Estimate"],
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "Estimate"],
+        lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"]),
+  t = c(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "t value"],
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "t value"],
+        lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "t value"]),
+  ci.lb = 
+    c(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] - 
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "Estimate"] - 
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] - 
+        lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] + 
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "Estimate"] + 
+        lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "Estimate"] + 
+        lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "Std. Error"] *
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePre", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_controllingForPriorPerf$coefficients["at_least_1_plan:covid_phasePost", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_controllingForPriorPerf_releveled$coefficients["at_least_1_plan:covid_phasePre", "t value"])))*2)
+)
+
+
+```
+
+### Is use and effectiveness dependent on prior performance?
+
+> These findings (which were consistent with our pre-registration), still held after controlling for students' prior performance. Indeed, Exam Playbook use still significantly predicted exam performance 
+(averaged effect sizes 
+Pre-Covid: b = `r effectiveness_table_by_phase_controllingForPriorPerf["Pre-Covid", "es"]` ([`r effectiveness_table_by_phase_controllingForPriorPerf["Pre-Covid", "es_ci"]`] percentage points, z = `r effectiveness_table_by_phase_controllingForPriorPerf["Pre-Covid", "es_z"]` 
+`r report.p.value(effectiveness_table_by_phase_controllingForPriorPerf["Pre-Covid", "es_p"])`, d = `r effectiveness_table_by_phase_controllingForPriorPerf["Pre-Covid", "standardized_es"]`; 
+During-Covid: b = `r effectiveness_table_by_phase_controllingForPriorPerf["During Covid", "es"]` ([`r effectiveness_table_by_phase_controllingForPriorPerf["During Covid", "es_ci"]`] percentage points, z = `r effectiveness_table_by_phase_controllingForPriorPerf["During Covid", "es_z"]`, 
+`r report.p.value(effectiveness_table_by_phase_controllingForPriorPerf["During Covid", "es_p"])`), 
+d = `r effectiveness_table_by_phase_controllingForPriorPerf["During Covid", "standardized_es"]`; 
+and Post-Covid: b = `r effectiveness_table_by_phase_controllingForPriorPerf["Post-Covid", "es"]` ([`r effectiveness_table_by_phase_controllingForPriorPerf["Post-Covid", "es_ci"]`] percentage points, z = `r effectiveness_table_by_phase_controllingForPriorPerf["Post-Covid", "es_z"]`, 
+`r report.p.value(effectiveness_table_by_phase_controllingForPriorPerf["Post-Covid", "es_p"])`), 
+d = `r effectiveness_table_by_phase_controllingForPriorPerf["Post-Covid", "standardized_es"]`)
+The differences between Pre- and During-Covid (t = `r lmer_pb_effect_covid_controllingForPriorPerf_df["Pre--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_controllingForPriorPerf_df["Pre--During", "p"])`) and between During and Post-Covid (t = `r lmer_pb_effect_covid_controllingForPriorPerf_df["Post--During", "t"]`,
+`r report.p.value(lmer_pb_effect_covid_controllingForPriorPerf_df["Post--During", "p"])`) remained significant. We observed the same results when we controlled for available prior GPA.
+>
+> Thus, using the Exam Playbook during the pandemic yielded even greater effectiveness compared to non-pandemic semesters. This may be because the intervention supports a much-needed boost to self-regulation that is especially useful amidst challenges and change, when students’ self-regulatory capacities are strained. There could be other alternative explanations, however, which we examine next.
+
+:::
+::: {.not-text}
+
+```{r covid-use-dependent-on-prior-performance, echo = T, eval=T}
+## differences in uptake at student level, based on prior perf
+
+
+## analysis plan: look at highest-level interactive model first
+##
+## in this case, interaction was not significant, 
+## so we go down to the additive model to interpret
+
+
+## highest-level interactive model (not significant)
+lmer_pb_use_priorPerf_interactive <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         high_performer = 
+           converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  glmer(at_least_1_plan ~  covid_phase * high_performer +
+          (1|course_title:semester_number) + (1|course_title),
+        family="binomial", data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_use_priorPerf_interactive))
+
+## removing interaction
+lmer_pb_use_priorPerf_justAdditive <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         high_performer = 
+           converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  glmer(at_least_1_plan ~  covid_phase + high_performer +
+          (1|course_title:semester_number) + (1|course_title),
+        family="binomial", data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_use_priorPerf_justAdditive))
+
+
+# 
+# ##### USING PRIOR GPA (with high missingness; dropping 43%)
+#
+#
+# lmer_pb_effect_controllingForPriorPerfGPA <- data_graded %>% 
+#   mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+#   lmer(exam_score_avrg ~ at_least_1_plan * covid_phase + prior_gpa +
+#          (1|course_title:semester_number) + (1|course_title), data=.) %>%
+#   summary()
+# 
+# lmer_pb_effect_controllingForPriorPerfGPA
+#
+#
+#
+# ## differences in uptake at student level, based on prior perf
+# lmer_pb_use_priorPerfGPA_interactive <- data_graded %>% 
+#   mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+#   glmer(at_least_1_plan ~  covid_phase * prior_gpa +
+#          (1|course_title:semester_number) + (1|course_title), family="binomial", data=.) %>%
+#   summary()
+# 
+# lmer_pb_use_priorPerfGPA_interactive
+# 
+# 
+# lmer_pb_use_priorPerfGPA_justAdditive <- data_graded %>% 
+#   mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+#   glmer(at_least_1_plan ~  covid_phase + prior_gpa +
+#          (1|course_title:semester_number) + (1|course_title), family="binomial", data=.) %>%
+#   summary()
+# 
+# 
+# lmer_pb_use_priorPerfGPA_justAdditive
+```
+
+
+For Use (model above): 
+
+- the interactions of (median) prior performance (college entrance scores) with Covid phase are not significant (
+`r report.p.value(lmer_pb_use_priorPerf_interactive$coefficients["covid_phasePre:high_performerTRUE", "Pr(>|z|)"])`,
+`r report.p.value(lmer_pb_use_priorPerf_interactive$coefficients["covid_phasePost:high_performerTRUE", "Pr(>|z|)"])`).
+
+- (removing the interactions), prior performance score does NOT predict use either
+(`r report.p.value(lmer_pb_use_priorPerf_justAdditive$coefficients["high_performerTRUE", "Pr(>|z|)"])`).
+
+
+```{r covid-effectiveness-dependent-on-prior-performance, echo=T, eval=T}
+## what about effectiveness?
+
+## analysis plan: look at highest-level interactive model first
+##
+## in this case, the 3-way interaction was not significant, 
+## so we go down to the 2-way model to interpret
+
+
+## highest-level (3-way) interactive model is not significant
+lmer_pb_effect_priorPerf_3way <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         high_performer = 
+           converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase * high_performer +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_effect_priorPerf_3way))
+
+
+
+## removing 3-way interaction, interpreting 2-way interactions instead
+lmer_pb_effect_priorPerf_additive <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         high_performer = 
+           converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase +
+         high_performer*at_least_1_plan +
+         (1|course_title:semester_number) + 
+         (1|course_title), data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_effect_priorPerf_additive))
+
+
+#--
+# RERUNNING the 2-way model with a LOW_PERFORMER variable instead, because
+# the interpretation in the text is "lower performing students do better",
+# using this "flipped" dummy variable essentially just flips the sign on the
+# coefficients. 
+lmer_pb_effect_priorPerf_additive_FLIPPED_COEF <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         low_performer = 
+           converted_SAT < median(converted_SAT, na.rm=T)) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase +
+         low_performer*at_least_1_plan +
+         (1|course_title:semester_number) + 
+         (1|course_title), data=.) %>%
+  summary()
+
+lmer_pb_effect_priorPerf_additive_FLIPPED_COEF_df = data.frame(
+  row.names = c("at_least_1_plan:low_performerTRUE"),
+  b = c(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "Estimate"]),
+  t = c(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "t value"]),
+  ci.lb = 
+    c(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "Estimate"] - 
+        lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "Estimate"] + 
+        lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF$coefficients["at_least_1_plan:low_performerTRUE", "t value"])))*2)
+)
+
+
+```
+
+
+For effectiveness (model above),
+
+- 3 way (covid x used x above_median_on_college_scores) not significant (Pre-During, `r report.p.value((1-pnorm(abs(lmer_pb_effect_priorPerf_3way$coefficients["at_least_1_plan:covid_phasePre:high_performerTRUE", "t value"])))*2)`, Post-During
+`r report.p.value((1-pnorm(abs(lmer_pb_effect_priorPerf_3way$coefficients["at_least_1_plan:covid_phasePost:high_performerTRUE", "t value"])))*2)`).
+- the 2 way (used x above_median_on_college_scores) is significant 
+  - b = `r lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"]`
+CI = 
+[`r lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"] - lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "Std. Error"] * qnorm(0.975)`, 
+`r lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"] + lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "Std. Error"] * qnorm(0.975)`
+], t = `r lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "t value"]`, `r report.p.value((1-pnorm(abs(lmer_pb_effect_priorPerf_additive$coefficients["at_least_1_plan:high_performerTRUE", "t value"])))*2)`) which suggests that students with lower prior achievement benefit more!
+
+:::
+::: {.text}
+
+> Were the larger gains during the pandemic driven by a self-selection effect, such as lower-achieving (perhaps, less self-regulated) students who did not use the Exam Playbook? As far as we can tell, no. As reported above, we still observed the hypothesized pattern of results even when controlling for students’ prior achievement levels, which tends to take into account many pre-existing individual differences in student motivation to perform, access to resources, non-academic responsibilities, social pressures, and other baseline differences that are associated with performance. We observed that higher performing students (above median on prior performance) did not use the Exam Playbook more than lower performing students across all semesters (`r report.p.value(lmer_pb_use_priorPerf_justAdditive$coefficients["high_performerTRUE", "Pr(>|z|)"])`) and this did not vary between pandemic and non-pandemic semesters 
+(Pre–During comparison `r report.p.value(lmer_pb_use_priorPerf_interactive$coefficients["covid_phasePre:high_performerTRUE", "Pr(>|z|)"])``, 
+and During–Post comparison 
+`r report.p.value(lmer_pb_use_priorPerf_interactive$coefficients["covid_phasePost:high_performerTRUE", "Pr(>|z|)"])`. 
+> 
+> In fact, lower-performing students benefitted more than higher-performing students from using the Exam Playbook 
+`r report.lmer.in.text(lmer_pb_effect_priorPerf_additive_FLIPPED_COEF_df, "at_least_1_plan:low_performerTRUE")`.
+This corroborates previous research (Chen et al., 2022), which found that using the Exam Playbook reduced performance gaps by gender, and for first-generation students, in STEM courses. Here, this relationship between Exam Playbook use and prior performance did not differ between pandemic and non-pandemic semesters 
+(Pre-During comparison: `r report.p.value((1-pnorm(abs(lmer_pb_effect_priorPerf_3way$coefficients["at_least_1_plan:covid_phasePre:high_performerTRUE", "t value"])))*2)`; 
+During-Post comparison: `r report.p.value((1-pnorm(abs(lmer_pb_effect_priorPerf_3way$coefficients["at_least_1_plan:covid_phasePost:high_performerTRUE", "t value"])))*2)`)
+-—suggesting that the Exam Playbook benefitted lower-performing students who used it more than higher-performing students, both in and out of Covid. >
+>
+> Logically, our findings for the increased effectiveness of the Exam Playbook during Covid cannot simply be explained by a self-selection of only higher-performing (who tend to be considered better-regulated) students using the Exam Playbook. Even if lower-performing students used the Exam Playbook even less during Covid than non-Covid semesters (which we did not find), lower-performing students also tend to benefit more, and so this should decrease our observed During Covid effect size, rather than increase it. Thus, differences in motivation or prior performance are unlikely to explain the larger gains during Covid.
+
+:::
+::: {.not-text}
+### Is use and effectiveness dependent on SES?
+```{r covid-use-dependent-on-SES, echo=T, eval=T}
+# in order to test dependence on family SES,
+# converted the SES values into an interval scale, 1-7
+data_graded = data_graded %>% 
+  mutate(
+    family_SES = as.numeric(
+      factor(EST_GROSS_FAM_INC_DES,
+             levels=c("Less than $25,000", "$25,000 - $49,999", 
+                      "$50,000 - $74,999", "$75,000 - $99,999", 
+                      "$100,000 - $149,999", "$150,000 - $199,999",
+                      "More than $200,000"),
+             labels=c(1:7))))
+
+# use: yeah
+lmer_pb_use_SES_2way <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  glmer(at_least_1_plan ~  covid_phase * family_SES +
+          (1|course_title:semester_number) + (1|course_title),
+        family="binomial", data=.) %>%
+  summary()
+# lmer_pb_use_SES_2way # not sig
+
+printCoefmat(coef(lmer_pb_use_SES_2way))
+
+lmer_pb_use_SES_justAdditive <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  glmer(at_least_1_plan ~  covid_phase + family_SES +
+         (1|course_title:semester_number) + (1|course_title), family="binomial", data=.) %>%
+  summary()
+# lmer_pb_use_SES_justAdditive # yes higher SES more likely to use it more
+
+printCoefmat(coef(lmer_pb_use_SES_justAdditive))
+```
+
+For Use: 
+
+- highest-order interactions with Covid phase are not significant (Pre-During comparison, p = `r report.p.value(lmer_pb_use_SES_2way$coefficients["covid_phasePre:family_SES", "Pr(>|z|)"])`, 
+Post-During comparison, p = 
+`r report.p.value(lmer_pb_use_SES_2way$coefficients["covid_phasePost:family_SES", "Pr(>|z|)"])`).
+- Family SES does predict exam playbook use (log OR = `r lmer_pb_use_SES_justAdditive$coefficients["family_SES", "Estimate"]` ; z=`r lmer_pb_use_SES_justAdditive$coefficients["family_SES", "z value"]`, `r report.p.value(lmer_pb_use_SES_justAdditive$coefficients["family_SES", "Pr(>|z|)"])`),
+
+```{r covid-effectiveness-dependent-on-SES, echo=T, eval=T}
+# effectiveness
+lmer_pb_effect_SES_3way <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase * family_SES +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+#lmer_pb_effect_SES_3way # 3 way not sig
+
+printCoefmat(coef(lmer_pb_effect_SES_3way))
+# (1-pnorm(0.9650))*2
+# (1-pnorm(0.8321))*2
+
+
+
+lmer_pb_effect_SES_additive <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During")) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase + family_SES * at_least_1_plan +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+#lmer_pb_effect_SES_additive # same answer as prior performance!
+
+printCoefmat(coef(lmer_pb_effect_SES_additive))
+
+
+
+
+# again, flipping sign on the "SES" variable because of interpretation in text
+# lower performing students do better.
+lmer_pb_effect_SES_additive_FLIP_SES_SIGN <- data_graded %>% 
+  mutate(covid_phase = fct_relevel(covid_phase, "During"),
+         family_SES = -1 * family_SES) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * covid_phase + family_SES * at_least_1_plan +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+lmer_pb_effect_SES_additive_FLIP_SES_SIGN_df = data.frame(
+  row.names = c("at_least_1_plan:family_SES"),
+  b = c(lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "Estimate"]),
+  t = c(lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "t value"]),
+  ci.lb = 
+    c(lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "Estimate"] - 
+        lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "Std. Error"] * 
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "Estimate"] + 
+        lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "Std. Error"] * 
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_pb_effect_SES_additive_FLIP_SES_SIGN$coefficients["at_least_1_plan:family_SES", "t value"])))*2)
+)
+
+
+
+```
+
+For effectiveness, 
+
+- 3 way (covid x used x SES) not significant 
+(Pre-During comparison, p = `r report.p.value((1-pnorm(abs(lmer_pb_effect_SES_3way$coefficients["at_least_1_plan:covid_phasePre:family_SES", "t value"])))*2)`, 
+Post-During comparison, p = 
+`r report.p.value((1-pnorm(abs(lmer_pb_effect_SES_3way$coefficients["at_least_1_plan:covid_phasePost:family_SES", "t value"])))*2)`).
+- the 2 way (used x SES) is significant 
+(b = `r lmer_pb_effect_SES_additive$coefficients["at_least_1_plan:family_SES","Estimate"]`, t = `r lmer_pb_effect_SES_additive$coefficients["at_least_1_plan:family_SES","t value"]`, `r report.p.value((1-pnorm(abs(lmer_pb_effect_SES_additive$coefficients["at_least_1_plan:family_SES","t value"])))*2)`
+) which suggests that students with lower SES     benefit more!
+
+:::
+::: {.text}
+> Could the effect be driven by differences in socio-economic status (SES)? The pandemic affected lower-SES students to a greater degree, especially in terms of access to technology and resources (Gee et al., 2023; Liao et al., 2022). Perhaps these students were therefore less likely to utilize the Exam Playbook amidst such difficulties. We tested this and observed similar results as with prior performance: although lower-SES students did use the Exam Playbook less 
+(log OR = `r lmer_pb_use_SES_justAdditive$coefficients["family_SES", "Estimate"]` ; z=`r lmer_pb_use_SES_justAdditive$coefficients["family_SES", "z value"]`, `r report.p.value(lmer_pb_use_SES_justAdditive$coefficients["family_SES", "Pr(>|z|)"])`)
+—this relationship did not differ between pandemic and non-pandemic semesters 
+(Pre-During comparison, p = `r report.p.value(lmer_pb_use_SES_2way$coefficients["covid_phasePre:family_SES", "Pr(>|z|)"])`, 
+Post-During comparison, p = 
+`r report.p.value(lmer_pb_use_SES_2way$coefficients["covid_phasePost:family_SES", "Pr(>|z|)"])`).
+In fact, lower-SES students benefitted more from using the Exam Playbook `r report.lmer.in.text(lmer_pb_effect_SES_additive_FLIP_SES_SIGN_df, "at_least_1_plan:family_SES")`—and this relationship did not differ between pandemic and non-pandemic semesters (Pre-During comparison, p = `r report.p.value((1-pnorm(abs(lmer_pb_effect_SES_3way$coefficients["at_least_1_plan:covid_phasePre:family_SES", "t value"])))*2)`, 
+Post-During comparison, p = 
+`r report.p.value((1-pnorm(abs(lmer_pb_effect_SES_3way$coefficients["at_least_1_plan:covid_phasePost:family_SES", "t value"])))*2)`). Thus, similar to prior performance, self-selection by SES does not explain our results. 
+
+
+# Heterogeneity by Individual Differences
+
+
+:::
+::: {.not-text}
+
+## Use: First-Gen, Gender, Race, Prior performance
+
+Here, we create a median split for prior performance, for ease of interpretation
+
+```{r use-by-demographics, echo=T, eval=T}
+
+print("Descriptives")
+table(data_graded$fg_status)
+
+table(data_graded$gender)
+
+table(data_graded$race)
+
+
+lmer_pb_use_demographics <- data_graded %>% 
+  mutate(race = fct_relevel(race, "White"),
+         high_performer = converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  glmer(at_least_1_plan ~  fg_status + gender + race + high_performer +
+         (1|course_title:semester_number) + (1|course_title), family="binomial", data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_use_demographics))
+
+lmer_pb_use_demographics_df = data.frame(
+  row.names = c("First-Gen", "Gender (Male)", "Race (Asian)", 
+                "Race (Black)", "Race (Hispanic)", "Prior Performance"),
+  b = c(lmer_pb_use_demographics$coefficients["fg_status", "Estimate"],
+        lmer_pb_use_demographics$coefficients["genderMale", "Estimate"],
+        lmer_pb_use_demographics$coefficients["raceAsian", "Estimate"],
+        lmer_pb_use_demographics$coefficients["raceBlack", "Estimate"],
+        lmer_pb_use_demographics$coefficients["raceHispanic", "Estimate"],
+        lmer_pb_use_demographics$coefficients["high_performerTRUE", "Estimate"]),
+  z = c(lmer_pb_use_demographics$coefficients["fg_status", "z value"],
+        lmer_pb_use_demographics$coefficients["genderMale", "z value"],
+        lmer_pb_use_demographics$coefficients["raceAsian", "z value"],
+        lmer_pb_use_demographics$coefficients["raceBlack", "z value"],
+        lmer_pb_use_demographics$coefficients["raceHispanic", "z value"],
+        lmer_pb_use_demographics$coefficients["high_performerTRUE", "z value"]),
+  ci.lb = 
+    c(lmer_pb_use_demographics$coefficients["fg_status", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["fg_status", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["genderMale", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["genderMale", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceAsian", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["raceAsian", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceBlack", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["raceBlack", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceHispanic", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["raceHispanic", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["high_performerTRUE", "Estimate"] - 
+        lmer_pb_use_demographics$coefficients["high_performerTRUE", "Std. Error"] *
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_use_demographics$coefficients["fg_status", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["fg_status", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["genderMale", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["genderMale", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceAsian", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["raceAsian", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceBlack", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["raceBlack", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["raceHispanic", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["raceHispanic", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_use_demographics$coefficients["high_performerTRUE", "Estimate"] + 
+        lmer_pb_use_demographics$coefficients["high_performerTRUE", "Std. Error"] *
+        qnorm(0.975)),
+  p = c(lmer_pb_use_demographics$coefficients["fg_status", "Pr(>|z|)"],
+        lmer_pb_use_demographics$coefficients["genderMale", "Pr(>|z|)"],
+        lmer_pb_use_demographics$coefficients["raceAsian", "Pr(>|z|)"],
+        lmer_pb_use_demographics$coefficients["raceBlack", "Pr(>|z|)"],
+        lmer_pb_use_demographics$coefficients["raceHispanic", "Pr(>|z|)"],
+        lmer_pb_use_demographics$coefficients["high_performerTRUE", "Pr(>|z|)"])
+)
+```
+
+
+```{r effectiveness-by-demographics, echo = T, eval=T}
+
+lmer_pb_effect_firstGen <- data_graded %>% 
+  lmer(exam_score_avrg ~ at_least_1_plan * fg_status + 
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_effect_firstGen))
+
+
+lmer_pb_effect_gender <- data_graded %>% 
+  lmer(exam_score_avrg ~ at_least_1_plan * gender +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_effect_gender))
+
+lmer_pb_effect_race <- data_graded %>% 
+  mutate(race = fct_relevel(race, "White")) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * race +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+printCoefmat(coef(lmer_pb_effect_race))
+
+
+lmer_pb_effect_priorPerf <- data_graded %>% 
+  mutate(high_performer = converted_SAT >= median(converted_SAT, na.rm=T)) %>%
+  lmer(exam_score_avrg ~ at_least_1_plan * high_performer +
+         (1|course_title:semester_number) + (1|course_title), data=.) %>%
+  summary()
+
+
+
+
+lmer_pb_effect_demographics_df = data.frame(
+  row.names = c("First-Gen", "Gender (Male)", "Race (Asian)", 
+                "Race (Black)", "Race (Hispanic)", "Prior Performance"),
+  b = c(lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Estimate"],
+        lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Estimate"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Estimate"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "Estimate"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "Estimate"],
+        lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"]),
+  t = c(lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "t value"],
+        lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "t value"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "t value"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "t value"],
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "t value"],
+        lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "t value"]),
+  ci.lb = 
+    c(lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Estimate"] - 
+        lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Estimate"] - 
+        lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Estimate"] - 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "Estimate"] - 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "Estimate"] - 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"] - 
+        lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "Std. Error"] *
+        qnorm(0.975)),
+  ci.ub = 
+    c(lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Estimate"] + 
+        lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Estimate"] + 
+        lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Std. Error"] * 
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Estimate"] + 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "Estimate"] + 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "Estimate"] + 
+        lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "Std. Error"] *
+        qnorm(0.975),
+      lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "Estimate"] + 
+        lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "Std. Error"] *
+        qnorm(0.975)),
+  p = c((1-pnorm(abs(lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_race$coefficients["at_least_1_plan:raceBlack", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_race$coefficients["at_least_1_plan:raceHispanic", "t value"])))*2,
+        (1-pnorm(abs(lmer_pb_effect_priorPerf$coefficients["at_least_1_plan:high_performerTRUE", "t value"])))*2)
+)
+```
+
+
+First-Gen
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["First-Gen", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["First-Gen", "ci.lb"]`, `r lmer_pb_use_demographics_df["First-Gen", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["First-Gen", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["First-Gen", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["First-Gen", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["First-Gen", "ci.lb"]`, `r lmer_pb_effect_demographics_df["First-Gen", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["First-Gen", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["First-Gen", "p"])`). 
+
+
+Gender (Male > Female)
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["Gender (Male)", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["Gender (Male)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Gender (Male)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Gender (Male)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Gender (Male)", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["Gender (Male)", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["Gender (Male)", "ci.lb"]`, `r lmer_pb_effect_demographics_df["Gender (Male)", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["Gender (Male)", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["Gender (Male)", "p"])`). 
+
+
+
+Race (Asian > White)
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["Race (Asian)", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["Race (Asian)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Asian)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Asian)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Asian)", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["Race (Asian)", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["Race (Asian)", "ci.lb"]`, `r lmer_pb_effect_demographics_df["Race (Asian)", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["Race (Asian)", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["Race (Asian)", "p"])`). 
+
+Race (Black > White)
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["Race (Black)", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["Race (Black)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Black)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Black)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Black)", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["Race (Black)", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["Race (Black)", "ci.lb"]`, `r lmer_pb_effect_demographics_df["Race (Black)", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["Race (Black)", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["Race (Black)", "p"])`). 
+
+Race (Hispanic > White)
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["Race (Hispanic)", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["Race (Hispanic)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Hispanic)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Hispanic)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Hispanic)", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["Race (Hispanic)", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["Race (Hispanic)", "ci.lb"]`, `r lmer_pb_effect_demographics_df["Race (Hispanic)", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["Race (Hispanic)", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["Race (Hispanic)", "p"])`). 
+
+
+
+Prior Performance (High > Low)
+
+Use
+(log odds = `r lmer_pb_use_demographics_df["Prior Performance", "b"]`, 
+CI = [`r lmer_pb_use_demographics_df["Prior Performance", "ci.lb"]`, `r lmer_pb_use_demographics_df["Prior Performance", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Prior Performance", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Prior Performance", "p"])`). 
+
+Effectiveness
+(b = `r lmer_pb_effect_demographics_df["Prior Performance", "b"]`, 
+CI = [`r lmer_pb_effect_demographics_df["Prior Performance", "ci.lb"]`, `r lmer_pb_effect_demographics_df["Prior Performance", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["Prior Performance", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["Prior Performance", "p"])`). 
+
+
+:::
+
+::: {.text}
+
+> We next investigated who tended to use the Exam Playbook (uptake), and who tended to benefit from it (benefits). We first examined prior performance as a moderator (using a median split on college entrance exam scores), and as pre-registered, we tested for gender, first-generation status, and race, as moderators. First, we found no significant differences between high vs. low performing students’ likelihoods of using the Exam Playbook (`r report.p.value(lmer_pb_use_demographics_df["Prior Performance", "p"])`), although lower-performing students tended to benefit more from using the Exam Playbook (lower > higher performing; `r report.lmer.in.text(lmer_pb_effect_demographics_df, "Prior Performance")`).
+> 
+> Female students were more likely to use the Exam Playbook 
+([M > F] log odds = `r lmer_pb_use_demographics_df["Gender (Male)", "b"]` [`r lmer_pb_use_demographics_df["Gender (Male)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Gender (Male)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Gender (Male)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Gender (Male)", "p"])`) 
+than male students, and also benefited more from its use 
+([M > F], `r report.lmer.in.text(lmer_pb_effect_demographics_df, "Gender (Male)")`).
+Against a backdrop where female students in our sample (of STEM classes) tend to perform worse 
+(untreated gap = `r lmer_pb_effect_gender$coefficients["genderMale", "Estimate"]` percentage points), 
+this intervention reduced the gender achievement gap by 
+`r abs(lmer_pb_effect_gender$coefficients["at_least_1_plan:genderMale", "Estimate"]/lmer_pb_effect_gender$coefficients["genderMale", "Estimate"]) * 100`%.
+Consistent with our preregistered predictions, these results are similar to, but numerically smaller than, what Chen et al. (2022) found (which was a 2.35 percentage point difference producing a 61.4% reduction in the gender achievement gap).
+>
+>
+> First-generation students (approximately 15% of the sample) were less likely to use the Exam Playbook 
+(log odds = `r lmer_pb_use_demographics_df["First-Gen", "b"]` [`r lmer_pb_use_demographics_df["First-Gen", "ci.lb"]`, `r lmer_pb_use_demographics_df["First-Gen", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["First-Gen", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["First-Gen", "p"])`), 
+but experienced larger benefits from its use 
+(`r report.lmer.in.text(lmer_pb_effect_demographics_df, "First-Gen")`)
+(b = `r lmer_pb_effect_demographics_df["First-Gen", "b"]` [`r lmer_pb_effect_demographics_df["First-Gen", "ci.lb"]`, `r lmer_pb_effect_demographics_df["First-Gen", "ci.ub"]`],
+t = `r lmer_pb_effect_demographics_df["First-Gen", "t"]`,
+`r report.p.value(lmer_pb_effect_demographics_df["First-Gen", "p"])`). 
+As first-generation students tended to perform worse in these STEM classes (untreated gap = `r lmer_pb_effect_firstGen$coefficients["fg_status", "Estimate"]` percentage points), using this intervention reduced the achievement gap by `r lmer_pb_effect_firstGen$coefficients["at_least_1_plan:fg_status", "Estimate"]/lmer_pb_effect_firstGen$coefficients["fg_status", "Estimate"] * 100`. 
+This was consistent in direction albeit smaller than what Chen et al. (2022) found in just 14 STEM classes (which was a 2.25 percentage point difference, producing a 32.0% reduction in the first-generation achievement gap).
+>
+>
+> When examining race, we found that Asian students tended to use the Exam Playbook more than White students 
+(log odds = `r lmer_pb_use_demographics_df["Race (Asian)", "b"]` [`r lmer_pb_use_demographics_df["Race (Asian)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Asian)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Asian)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Asian)", "p"])`),
+whereas Black (log odds = `r lmer_pb_use_demographics_df["Race (Black)", "b"]` [`r lmer_pb_use_demographics_df["Race (Black)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Black)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Black)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Black)", "p"])`) 
+and Hispanic  (log odds = `r lmer_pb_use_demographics_df["Race (Hispanic)", "b"]` [`r lmer_pb_use_demographics_df["Race (Hispanic)", "ci.lb"]`, `r lmer_pb_use_demographics_df["Race (Hispanic)", "ci.ub"]`],
+z = `r lmer_pb_use_demographics_df["Race (Hispanic)", "z"]`,
+`r report.p.value(lmer_pb_use_demographics_df["Race (Hispanic)", "p"])`)
+students tended to use it less than White students. For effectiveness, we found that Asian students tended to benefit less from using the Exam Playbook compared to White students 
+`r report.lmer.in.text(lmer_pb_effect_demographics_df, "Race (Asian)")`—but the benefit to Asian students was still positive at `r lmer_pb_effect_race$coefficients["at_least_1_plan", "Estimate"] + lmer_pb_effect_race$coefficients["at_least_1_plan:raceAsian", "Estimate"]` percentage points. By contrast, Black students tended to benefit more from using the Exam Playbook than White students (`r report.lmer.in.text(lmer_pb_effect_demographics_df, "Race (Black)")`). The benefit to Hispanic students was not significantly different from that to White students (`r report.p.value(lmer_pb_effect_demographics_df["Race (Hispanic)", "p"])`).
+>
+> Overall, these heterogeneity results replicated the general story from our earlier effectiveness study with just two semesters’ of data (Chen et al., 2022), in which the Exam Playbook intervention seemed to confer more benefit to groups that were not performing as well in these STEM courses to begin with—including those with lower prior performance, female students, first-generation students, and Black students compared to White students. Among all of the subgroups mentioned in our analyses, the effect was significant and positive. Thus, the Exam Playbook seems to benefit students on average, and even more so lower-performing students. This speaks to the importance of strategic learning, as well as the potential for interventions that target that psychology, for reducing persistent achievement gaps and promoting greater equity in STEM fields. 
+
+
+:::
+::: {.not-text}
+# Additional descriptives (for methods section)
+
+#### Multi-enrolled students
+
+```{r multi-enrolled-students, echo=T, eval=T}
+d_multiEnrolled = data_graded %>% group_by(user_id) %>% summarize(count = n())
+
+print(paste("Number of unique students:", sum(table(d_multiEnrolled$count))))
+
+print(paste("Distribution of # of enrollments:"))
+pander(table(d_multiEnrolled$count))
+
+print(paste("So ", sum(d_multiEnrolled$count==1), "students took 1 course, etc..."))
+
+d_multiEnrolled_course = data_graded %>% group_by(user_id, course_title) %>% summarize(count = n())
+
+
+
+## for all students enrolled in 2 courses (count==2)
+print("For students enrolled in 2 courses, how many took all unique courses?")
+count_user_ids = ((d_multiEnrolled %>% filter(count==2))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+d_repeat = d_user_title_count %>% filter(count>1)
+print("The above table shows *instances* of userid and course co-occurences")
+print(paste("So there are", sum(d_user_title_count$count==1), "instances of each userid taking each course once; so", (d_user_title_count %>% filter(count==1) %>% distinct(user_id) %>% nrow()), "students who took all unique courses"))
+print(paste("So only", length(unique(d_repeat$user_id)), "students repeated courses"))
+
+
+
+## for all students enrolled in 3 courses (count==3)
+print("For students enrolled in 3 courses, how many took all unique courses?")
+count_user_ids = ((d_multiEnrolled %>% filter(count==3))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+# subtract out those who have repeated courses
+count_user_ids = (d_user_title_count %>% filter(count>1))$user_id
+print(paste(length(unique((d_user_title_count %>% filter(!(user_id %in% count_user_ids)))$user_id)), "students took all unique courses"))
+
+
+## for all students enrolled in 4 courses (count==4)
+print("For students enrolled in 4 courses, how many took all unique courses?")
+count_user_ids = ((d_multiEnrolled %>% filter(count==4))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+# subtract out those who have repeated courses
+count_user_ids = (d_user_title_count %>% filter(count>1))$user_id
+print(paste(length(unique((d_user_title_count %>% filter(!(user_id %in% count_user_ids)))$user_id)), "students took all unique courses"))
+
+
+
+## for all students enrolled in 5 courses (count==5)
+print("For students enrolled in 5 courses, how many took all unique courses?")
+count_user_ids = ((d_multiEnrolled %>% filter(count==5))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+# subtract out those who have repeated courses
+count_user_ids = (d_user_title_count %>% filter(count>1))$user_id
+print(paste(length(unique((d_user_title_count %>% filter(!(user_id %in% count_user_ids)))$user_id)), "students took all unique courses"))
+
+
+
+## for all students enrolled in 6 courses (count==6)
+print("For students enrolled in 6 courses, how many took all unique courses?")
+count_user_ids = ((d_multiEnrolled %>% filter(count==6))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+# subtract out those who have repeated courses
+count_user_ids = (d_user_title_count %>% filter(count>1))$user_id
+print(paste("Only", length(unique((d_user_title_count %>% filter(!(user_id %in% count_user_ids)))$user_id)), "student took all unique courses"))
+
+
+## for all students enrolled in 8 courses (count==8)
+print("For students enrolled in 8 courses, how many took all unique courses? (There's only one student, and this was their distribution:")
+count_user_ids = ((d_multiEnrolled %>% filter(count==8))$user_id)
+d_user_title_count = d_multiEnrolled_course %>% filter(user_id %in% count_user_ids)
+pander(table(d_user_title_count$count))
+
+
+
+
+# table(data_graded$user_id)
+
+# d_same_semester = data_graded %>% group_by(user_id, semester) %>% summarize(count = n())
+# 
+# d_same_semester %>% filter(count>1)
+
+#duplicated_d1 = data_graded[duplicated(data_graded),]
+#duplicated_d1$course_semester
+```
+
+
+# R Session Info (for reproducibility)
+
+```{r session-info, results='asis'}
+sessionInfo()
+```
+
+:::
